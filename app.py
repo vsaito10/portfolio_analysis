@@ -19,6 +19,7 @@ from portfolio import (
     cumulative_returns,
     cvar,
     drawdown_recovery_days,
+    forward_summary,
     get_close_prices,
     hill_estimator,
     max_drawdown,
@@ -26,6 +27,7 @@ from portfolio import (
     portfolio_beta,
     portfolio_correlation,
     sharpe_ratio,
+    simulate_forward_prices,
     skewness_ci,
     sortino_ratio,
     stable_tail_index,
@@ -144,6 +146,42 @@ def draw_heatmap_plotly(name, daily_ret):
     )
     st.plotly_chart(fig, width='stretch')
 
+def _fan_chart(fig, x, paths, *, fill_rgb, path_color, median_color,
+               row=None, col=None, show_legend=True, max_lines=None):
+    """Add simulated paths, 5–95 / 25–75 percentile bands and the median to `fig`.
+
+    `paths` has shape (n_sims, len(x)). Returns the (p5, p50, p95) arrays so the
+    caller can annotate end values. `max_lines` caps how many raw paths are drawn.
+    Pass `row` only for figures built with make_subplots.
+    """
+    pos = {} if row is None else {"row": row, "col": col or 1}
+    p5, p25, p50, p75, p95 = np.percentile(paths, [5, 25, 50, 75, 95], axis=0)
+    x_list = list(x)
+
+    # Batch all simulation paths into one trace with None separators
+    xs, ys = [], []
+    for path in paths[:max_lines]:
+        xs.extend([*x_list, None])
+        ys.extend([*path.tolist(), None])
+    fig.add_trace(go.Scatter(
+        x=xs, y=ys, mode="lines",
+        line={"color": path_color, "width": 0.5},
+        opacity=0.08, name="Simulations", showlegend=show_legend,
+    ), **pos)
+
+    for hi, lo, alpha, label in [(p95, p5, 0.15, "5–95th pct"), (p75, p25, 0.30, "25–75th pct")]:
+        fig.add_trace(go.Scatter(x=x_list, y=hi, mode="lines", line={"width": 0},
+                                 showlegend=False), **pos)
+        fig.add_trace(go.Scatter(x=x_list, y=lo, fill="tonexty",
+                                 fillcolor=f"rgba({fill_rgb},{alpha})", line={"width": 0},
+                                 name=label, showlegend=show_legend), **pos)
+
+    fig.add_trace(go.Scatter(x=x_list, y=p50, mode="lines",
+                             line={"color": median_color, "width": 2},
+                             name="Median", showlegend=show_legend), **pos)
+    return p5, p50, p95
+
+
 # ---------------------------------------------------------------------------
 # Portfolio helpers
 # ---------------------------------------------------------------------------
@@ -195,7 +233,9 @@ def _close_price_on(ticker: str, date_str: str) -> float | None:
 # ---------------------------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------------------------
-tab_builder, tab_analysis = st.tabs(["Portfolio Builder", "Analysis"])
+tab_builder, tab_analysis, tab_forward = st.tabs(
+    ["Portfolio Builder", "Analysis", "Forward Simulator"]
+)
 
 # ===========================================================================
 # TAB 1 — Portfolio Builder
@@ -770,6 +810,246 @@ with tab_builder:
         st.rerun()
 
 # ===========================================================================
+# TAB 3 — Forward Simulator
+# ===========================================================================
+# Rendered before the Analysis tab on purpose: Analysis calls st.stop() when it
+# has not been run, which would end the script before this tab is drawn.
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_close_prices(tickers: tuple[str, ...], start: str, end: str) -> pd.DataFrame:
+    return get_close_prices(list(tickers), start, end)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_forward_sim(prices, shares, n_sims, n_days, method, block_size,
+                        mu_override, vol_mult, contribution, rebalance):
+    return simulate_forward_prices(
+        prices, shares, n_sims, n_days, method=method, block_size=block_size,
+        mu_override=mu_override, vol_mult=vol_mult,
+        monthly_contribution=contribution, rebalance=rebalance,
+    )
+
+
+_FWD_METHOD_LABELS = {
+    "Block bootstrap (histórico conjunto)": "block_bootstrap",
+    "GBM correlacionado (normal)":          "gbm",
+    "Student-t multivariada (caudas gordas)": "student_t",
+}
+
+# A fragment: changing a control here reruns only this function, not the whole
+# script. Without it every tweak re-downloaded prices in Portfolio Builder and
+# recomputed the entire Analysis tab, so this tab looked frozen for seconds.
+@st.fragment
+def _forward_simulator():
+    st.header("🔮 Forward Price Simulator")
+    st.caption(
+        "Projeta o preço de cada ativo em conjunto (preservando correlações) a partir "
+        "do último fechamento e reagrega no valor da carteira atual (ações em aberto × preço)."
+    )
+
+    fwd_ports = {k: v for k, v in st.session_state.portfolios.items() if _net_shares(v)}
+    if not fwd_ports:
+        st.info("Adicione posições em aberto em **Portfolio Builder** para simular.")
+    else:
+        st.caption("Ajuste os parâmetros e as premissas e clique em "
+                   "**🔄 Atualizar simulação** para recalcular.")
+        with st.form("fwd_form"):
+            c1, c2, c3, c4 = st.columns(4)
+            fwd_name   = c1.selectbox("Portfolio", list(fwd_ports))
+            fwd_method = _FWD_METHOD_LABELS[c2.selectbox("Modelo", list(_FWD_METHOD_LABELS))]
+            fwd_days   = c3.number_input("Horizonte (pregões)", min_value=21, max_value=1260,
+                                         value=252, step=21, key="fwd_days")
+            fwd_sims   = c4.number_input("Simulações", min_value=100, max_value=5000,
+                                         value=1000, step=100, key="fwd_sims")
+
+            c5, c6, c7, c8, c9 = st.columns(5)
+            fwd_calib_start = c5.date_input("Calibrar desde",
+                                            value=today() - timedelta(days=3 * 365), key="fwd_calib")
+            fwd_vol_mult = c6.slider("Multiplicador de volatilidade", 0.0, 3.0, 1.0, 0.1,
+                                     help="1.0 = vol histórica; 1.5 = cenário de estresse.")
+            fwd_contrib = c7.number_input("Aporte mensal", min_value=0.0, value=0.0, step=100.0,
+                                          help="Somado a cada 21 pregões, dividido pelos pesos-alvo.")
+            fwd_rebal = c8.selectbox("Rebalanceamento", ["none", "monthly"],
+                                     format_func=lambda s: "Nenhum" if s == "none" else "Mensal")
+            fwd_block = c9.number_input("Bloco do bootstrap (pregões)", min_value=1, max_value=63,
+                                        value=10, step=1,
+                                        help="Só usado no block bootstrap. Blocos maiores preservam "
+                                             "mais clustering de volatilidade.")
+
+            fwd_shares = _net_shares(fwd_ports[fwd_name])
+            fwd_tickers = tuple(sorted(fwd_shares))
+            currency = "R$" if all(t.upper().endswith(".SA") for t in fwd_tickers) else "$"
+
+            with st.spinner("Baixando preços…"):
+                try:
+                    fwd_prices = _cached_close_prices(
+                        fwd_tickers, fwd_calib_start.strftime("%Y-%m-%d"),
+                        (today() + timedelta(days=1)).strftime("%Y-%m-%d"),
+                    )
+                except PRICE_FETCH_ERRORS as e:
+                    st.error(f"Falha ao baixar preços: {e}")
+                    fwd_prices = None
+
+            if fwd_prices is not None:
+                if isinstance(fwd_prices.columns, pd.MultiIndex):
+                    fwd_prices.columns = fwd_prices.columns.get_level_values(0)
+                missing = [t for t in fwd_tickers if t not in fwd_prices.columns
+                           or fwd_prices[t].dropna().empty]
+                if missing:
+                    st.warning(f"Sem histórico de preço, ignorados: {', '.join(missing)}")
+                fwd_shares = {t: s for t, s in fwd_shares.items() if t not in missing}
+                calib = fwd_prices[[t for t in fwd_tickers if t not in missing]].dropna()
+
+            ready = fwd_prices is not None and bool(fwd_shares) and len(calib) > 30
+            mu_override = {}
+            if ready:
+                # --- Per-asset assumptions (editable) ---
+                log_r = np.log(calib / calib.shift(1)).dropna()
+                last_px = calib.iloc[-1]
+                pos_val = pd.Series(fwd_shares) * last_px
+                assump = pd.DataFrame({
+                    "Ações": pd.Series(fwd_shares),
+                    "Último preço": last_px,
+                    "Peso (%)": pos_val / pos_val.sum() * 100,
+                    "Vol. anual hist. (%)": log_r.std() * np.sqrt(252) * 100,
+                    "CAGR hist. (%)": np.expm1(log_r.mean() * 252) * 100,
+                }).loc[list(fwd_shares)]
+                assump["CAGR esperado (%)"] = assump["CAGR hist. (%)"]
+
+                st.markdown("**Premissas por ativo** — edite *CAGR esperado* para montar um cenário.")
+                edited = st.data_editor(
+                    assump.round(2),
+                    disabled=[c for c in assump.columns if c != "CAGR esperado (%)"],
+                    width='stretch', key=f"fwd_assump_{fwd_name}",
+                )
+                st.caption(
+                    f"Calibração: {calib.index[0]:%d/%m/%Y} → {calib.index[-1]:%d/%m/%Y} "
+                    f"({len(calib)} pregões em comum)."
+                )
+                mu_override = {t: float(edited.loc[t, "CAGR esperado (%)"]) / 100 for t in edited.index}
+
+            st.form_submit_button("🔄 Atualizar simulação", type="primary")
+
+        if fwd_prices is not None and not ready:
+            st.warning("Histórico em comum insuficiente para calibrar (mínimo de 30 pregões).")
+
+        if ready:
+            with st.spinner("Simulando…"):
+                try:
+                    sim = _cached_forward_sim(
+                        calib, fwd_shares, int(fwd_sims), int(fwd_days), fwd_method,
+                        int(fwd_block), mu_override, float(fwd_vol_mult),
+                        float(fwd_contrib), fwd_rebal,
+                    )
+                except ValueError as e:
+                    st.error(str(e))
+                    sim = None
+
+            if sim is not None:
+                vp, invested = sim["value_paths"], sim["invested"]
+                summ = forward_summary(vp, invested)
+                v0 = vp[0, 0]
+                pct = summ["percentiles"]
+
+                # --- Headline metrics ---
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Valor atual", f"{currency} {v0:,.0f}")
+                m2.metric("Mediana no horizonte", f"{currency} {pct['P50']:,.0f}",
+                          f"{(pct['P50'] / invested[-1] - 1) * 100:+.1f}% vs investido")
+                m3.metric("Prob. de perda", f"{summ['prob_loss'] * 100:.1f}%")
+                m4.metric("CVaR 95% (horizonte)", f"{currency} {summ['cvar']:,.0f}",
+                          help=f"VaR 95%: {currency} {summ['var']:,.0f}. Perda média nos 5% piores cenários.")
+                m5.metric("Max drawdown mediano", f"{summ['median_max_drawdown'] * 100:.1f}%",
+                          help=f"Pior 5% dos caminhos: {summ['p95_max_drawdown'] * 100:.1f}%")
+                if sim["nu"] is not None:
+                    st.caption(f"Graus de liberdade da t estimados pela curtose: ν = {sim['nu']:.1f}")
+                if fwd_contrib and fwd_rebal == "none":
+                    st.caption("Drawdown inclui o efeito dos aportes, que amortecem quedas.")
+
+                # --- Fan chart of portfolio value ---
+                x_dates = pd.bdate_range(calib.index[-1], periods=int(fwd_days) + 1)
+                fig_fwd = go.Figure()
+                p5, p50, p95 = _fan_chart(fig_fwd, x_dates, vp, fill_rgb="46,139,87",
+                                          path_color="seagreen", median_color="darkgreen",
+                                          max_lines=200)
+                fig_fwd.add_trace(go.Scatter(
+                    x=x_dates, y=invested, mode="lines", name="Capital investido",
+                    line={"color": "black", "dash": "dash", "width": 1},
+                ))
+                for val in (p5[-1], p50[-1], p95[-1]):
+                    fig_fwd.add_annotation(x=x_dates[-1], y=val, text=f"{currency} {val:,.0f}",
+                                           showarrow=False, xanchor="left",
+                                           font={"color": "darkgreen", "size": 10})
+                fig_fwd.update_layout(height=520, yaxis_title=f"Valor da carteira ({currency})",
+                                      xaxis_title="Data (pregões projetados)")
+                st.plotly_chart(fig_fwd, width='stretch')
+
+                # --- Final value distribution ---
+                final = vp[:, -1]
+                fig_hist = go.Figure(go.Histogram(x=final, nbinsx=60,
+                                                  marker_color="seagreen", opacity=0.75,
+                                                  name="Valor final"))
+                for val, lbl, color in [
+                    (invested[-1], "Investido", "black"),
+                    (invested[-1] - summ["var"], "VaR 95%", "orange"),
+                    (invested[-1] - summ["cvar"], "CVaR 95%", "red"),
+                    (pct["P50"], "Mediana", "darkgreen"),
+                ]:
+                    # Labels go in the legend, not on the lines: VaR/CVaR (and
+                    # Investido/Mediana) are often close enough for text to overlap.
+                    fig_hist.add_vline(x=val, line={"color": color, "dash": "dash"})
+                    fig_hist.add_trace(go.Scatter(
+                        x=[None], y=[None], mode="lines",
+                        line={"color": color, "dash": "dash"},
+                        name=f"{lbl}: {currency} {val:,.0f}",
+                    ))
+                fig_hist.data[0].showlegend = False
+                fig_hist.update_layout(
+                    height=380, xaxis_title=f"Valor final ({currency})",
+                    yaxis_title="Nº de cenários",
+                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02,
+                            "xanchor": "left", "x": 0},
+                )
+                st.plotly_chart(fig_hist, width='stretch')
+
+                # --- Per-asset forward prices ---
+                st.markdown("**Preço projetado por ativo no horizonte**")
+                a_pct = sim["asset_pct"][:, -1, :]  # (5 percentiles, n_assets)
+                final_contrib = (np.median(sim["asset_final"], axis=0)
+                                 * np.array([fwd_shares[t] for t in sim["tickers"]]))
+                per_asset = pd.DataFrame({
+                    "Preço atual": sim["s0"],
+                    "P5": a_pct[0], "P25": a_pct[1], "P50": a_pct[2],
+                    "P75": a_pct[3], "P95": a_pct[4],
+                    "Retorno P50 (%)": (a_pct[2] / sim["s0"] - 1) * 100,
+                    "Prob. abaixo do atual (%)": (sim["asset_final"] < sim["s0"]).mean(0) * 100,
+                }, index=sim["tickers"])
+                if not fwd_contrib and fwd_rebal == "none":
+                    per_asset["Valor P50 da posição"] = final_contrib
+                st.dataframe(per_asset.round(2), width='stretch')
+
+                sel_asset = st.selectbox("Ver bandas de preço do ativo", sim["tickers"])
+                j = sim["tickers"].index(sel_asset)
+                band = sim["asset_pct"][:, :, j]
+                fig_a = go.Figure()
+                for hi, lo, alpha, label in [(4, 0, 0.15, "5–95th pct"), (3, 1, 0.30, "25–75th pct")]:
+                    fig_a.add_trace(go.Scatter(x=x_dates, y=band[hi], line={"width": 0},
+                                               showlegend=False))
+                    fig_a.add_trace(go.Scatter(x=x_dates, y=band[lo], fill="tonexty",
+                                               fillcolor=f"rgba(46,139,87,{alpha})",
+                                               line={"width": 0}, name=label))
+                fig_a.add_trace(go.Scatter(x=x_dates, y=band[2], name="Mediana",
+                                           line={"color": "darkgreen", "width": 2}))
+                hist_tail = calib[sel_asset].iloc[-252:]
+                fig_a.add_trace(go.Scatter(x=hist_tail.index, y=hist_tail.values,
+                                           name="Histórico", line={"color": "gray", "width": 1.5}))
+                fig_a.update_layout(height=400, yaxis_title=f"Preço {sel_asset}")
+                st.plotly_chart(fig_a, width='stretch')
+
+
+with tab_forward:
+    _forward_simulator()
+
+# ===========================================================================
 # TAB 2 — Analysis
 # ===========================================================================
 with tab_analysis:
@@ -795,7 +1075,7 @@ with tab_analysis:
             st.error(f"Failed to download prices: {e}")
             st.stop()
 
-    benchmark_returns = prices[benchmark].pct_change().dropna()
+    benchmark_returns = prices[benchmark].pct_change(fill_method=None).dropna()
 
     metrics       = {}
     cum_ret_all   = {}
@@ -970,7 +1250,7 @@ with tab_analysis:
     # All portfolio tickers (excluding benchmark)
     port_tickers = list({p["ticker"] for purchases in portfolios.values() for p in purchases})
     ticker_prices = prices[port_tickers]
-    monthly_ticker = ticker_prices.resample("ME").last().pct_change().dropna() * 100
+    monthly_ticker = ticker_prices.resample("ME").last().pct_change(fill_method=None).dropna() * 100
 
     top_rows = []
     for dt, row in monthly_ticker.iterrows():
@@ -1010,7 +1290,7 @@ with tab_analysis:
             st.caption(f"{port_name}: need at least 2 tickers for correlation.")
             continue
 
-        corr = prices[tickers].pct_change().dropna().corr()
+        corr = prices[tickers].pct_change(fill_method=None).dropna().corr()
         z    = corr.values
         text = np.vectorize(lambda v: f"{v:.2f}")(z)
 
@@ -1047,38 +1327,10 @@ with tab_analysis:
         sampled = rng.choice(r, size=(mc_sims, mc_days), replace=True)
         paths   = np.cumprod(1 + sampled, axis=1) - 1
 
-        final_values = paths[:, -1] * 100
-        p5   = np.percentile(paths,  5, axis=0) * 100
-        p25  = np.percentile(paths, 25, axis=0) * 100
-        p50  = np.percentile(paths, 50, axis=0) * 100
-        p75  = np.percentile(paths, 75, axis=0) * 100
-        p95  = np.percentile(paths, 95, axis=0) * 100
         days = np.arange(1, mc_days + 1)
-
-        # Batch all simulation paths into one trace with None separators
-        xs, ys = [], []
-        for path in paths:
-            xs.extend(days.tolist() + [None])
-            ys.extend((path * 100).tolist() + [None])
-        fig_mc.add_trace(go.Scatter(
-            x=xs, y=ys, mode="lines",
-            line={"color": "steelblue", "width": 0.5},
-            opacity=0.08, name="Simulations", showlegend=(i == 1),
-        ), row=i, col=1)
-
-        # Confidence bands (5-95, 25-75)
-        fig_mc.add_trace(go.Scatter(x=days, y=p95, mode="lines", line={"width": 0}, showlegend=False), row=i, col=1)
-        fig_mc.add_trace(go.Scatter(x=days, y=p5, fill="tonexty",
-            fillcolor="rgba(70,130,180,0.15)", line={"width": 0},
-            name="5–95th pct", showlegend=(i == 1)), row=i, col=1)
-        fig_mc.add_trace(go.Scatter(x=days, y=p75, mode="lines", line={"width": 0}, showlegend=False), row=i, col=1)
-        fig_mc.add_trace(go.Scatter(x=days, y=p25, fill="tonexty",
-            fillcolor="rgba(70,130,180,0.30)", line={"width": 0},
-            name="25–75th pct", showlegend=(i == 1)), row=i, col=1)
-
-        # Median line
-        fig_mc.add_trace(go.Scatter(x=days, y=p50, mode="lines",
-            line={"color": "navy", "width": 2}, name="Median", showlegend=(i == 1)), row=i, col=1)
+        p5, p50, p95 = _fan_chart(fig_mc, days, paths * 100, fill_rgb="70,130,180",
+                                  path_color="steelblue", median_color="navy",
+                                  row=i, show_legend=(i == 1))
 
         # Zero reference line
         fig_mc.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
@@ -1114,34 +1366,10 @@ with tab_analysis:
                                      size=(mc_sims, mc_days), random_state=rng_t)
         paths = np.cumprod(1 + sampled, axis=1) - 1
 
-        p5  = np.percentile(paths,  5, axis=0) * 100
-        p25 = np.percentile(paths, 25, axis=0) * 100
-        p50 = np.percentile(paths, 50, axis=0) * 100
-        p75 = np.percentile(paths, 75, axis=0) * 100
-        p95 = np.percentile(paths, 95, axis=0) * 100
         days = np.arange(1, mc_days + 1)
-
-        xs, ys = [], []
-        for path in paths:
-            xs.extend(days.tolist() + [None])
-            ys.extend((path * 100).tolist() + [None])
-        fig_mct.add_trace(go.Scatter(
-            x=xs, y=ys, mode="lines",
-            line={"color": "darkorange", "width": 0.5},
-            opacity=0.08, name="Simulations", showlegend=(i == 1),
-        ), row=i, col=1)
-
-        fig_mct.add_trace(go.Scatter(x=days, y=p95, mode="lines", line={"width": 0}, showlegend=False), row=i, col=1)
-        fig_mct.add_trace(go.Scatter(x=days, y=p5, fill="tonexty",
-            fillcolor="rgba(255,140,0,0.15)", line={"width": 0},
-            name="5–95th pct", showlegend=(i == 1)), row=i, col=1)
-        fig_mct.add_trace(go.Scatter(x=days, y=p75, mode="lines", line={"width": 0}, showlegend=False), row=i, col=1)
-        fig_mct.add_trace(go.Scatter(x=days, y=p25, fill="tonexty",
-            fillcolor="rgba(255,140,0,0.30)", line={"width": 0},
-            name="25–75th pct", showlegend=(i == 1)), row=i, col=1)
-
-        fig_mct.add_trace(go.Scatter(x=days, y=p50, mode="lines",
-            line={"color": "saddlebrown", "width": 2}, name="Median", showlegend=(i == 1)), row=i, col=1)
+        p5, p50, p95 = _fan_chart(fig_mct, days, paths * 100, fill_rgb="255,140,0",
+                                  path_color="darkorange", median_color="saddlebrown",
+                                  row=i, show_legend=(i == 1))
 
         fig_mct.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
 
@@ -1183,34 +1411,10 @@ with tab_analysis:
         sampled = np.clip(sampled, -0.5, 0.5)
         paths = np.cumprod(1 + sampled, axis=1) - 1
 
-        p5  = np.percentile(paths,  5, axis=0) * 100
-        p25 = np.percentile(paths, 25, axis=0) * 100
-        p50 = np.percentile(paths, 50, axis=0) * 100
-        p75 = np.percentile(paths, 75, axis=0) * 100
-        p95 = np.percentile(paths, 95, axis=0) * 100
         days = np.arange(1, mc_days + 1)
-
-        xs, ys = [], []
-        for path in paths:
-            xs.extend(days.tolist() + [None])
-            ys.extend((path * 100).tolist() + [None])
-        fig_mcc.add_trace(go.Scatter(
-            x=xs, y=ys, mode="lines",
-            line={"color": "purple", "width": 0.5},
-            opacity=0.08, name="Simulations", showlegend=(i == 1),
-        ), row=i, col=1)
-
-        fig_mcc.add_trace(go.Scatter(x=days, y=p95, mode="lines", line={"width": 0}, showlegend=False), row=i, col=1)
-        fig_mcc.add_trace(go.Scatter(x=days, y=p5, fill="tonexty",
-            fillcolor="rgba(128,0,128,0.15)", line={"width": 0},
-            name="5–95th pct", showlegend=(i == 1)), row=i, col=1)
-        fig_mcc.add_trace(go.Scatter(x=days, y=p75, mode="lines", line={"width": 0}, showlegend=False), row=i, col=1)
-        fig_mcc.add_trace(go.Scatter(x=days, y=p25, fill="tonexty",
-            fillcolor="rgba(128,0,128,0.30)", line={"width": 0},
-            name="25–75th pct", showlegend=(i == 1)), row=i, col=1)
-
-        fig_mcc.add_trace(go.Scatter(x=days, y=p50, mode="lines",
-            line={"color": "indigo", "width": 2}, name="Median", showlegend=(i == 1)), row=i, col=1)
+        p5, p50, p95 = _fan_chart(fig_mcc, days, paths * 100, fill_rgb="128,0,128",
+                                  path_color="purple", median_color="indigo",
+                                  row=i, show_legend=(i == 1))
 
         fig_mcc.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
 
@@ -1370,7 +1574,7 @@ with tab_analysis:
             if ticker not in prices.columns:
                 skipped.append(ticker)
                 continue
-            stock_ret = prices[ticker].pct_change().dropna()
+            stock_ret = prices[ticker].pct_change(fill_method=None).dropna()
             if len(stock_ret) < MIN_COMPUTABLE_OBSERVATIONS:
                 skipped.append(ticker)
                 continue

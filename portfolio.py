@@ -589,3 +589,158 @@ if __name__ == "__main__":
 
     print("\n=== US Portfolio Comparison ===\n")
     print(us_results.to_string())
+
+
+# ---------------------------------------------------------------------------
+# Forward price simulation
+# ---------------------------------------------------------------------------
+FORWARD_METHODS = ("block_bootstrap", "gbm", "student_t")
+_TRADING_DAYS_PER_MONTH = 21
+
+
+def _student_t_dof(log_ret: np.ndarray) -> float:
+    """Degrees of freedom for a multivariate-t, from pooled excess kurtosis.
+
+    For a Student-t, excess kurtosis = 6 / (nu - 4), so nu = 4 + 6 / k. Clipped
+    to [3, 30]: below 3 the variance barely exists, above 30 it is ~normal.
+    """
+    z = (log_ret - log_ret.mean(0)) / log_ret.std(0, ddof=1)
+    k = float(np.mean(z**4) - 3.0)
+    return 30.0 if k <= 0.2 else float(np.clip(4.0 + 6.0 / k, 3.0, 30.0))
+
+
+def simulate_forward_prices(
+    prices: pd.DataFrame,
+    shares: dict[str, float],
+    n_sims: int,
+    n_days: int,
+    method: str = "block_bootstrap",
+    block_size: int = 10,
+    mu_override: dict[str, float] | None = None,
+    vol_mult: float = 1.0,
+    monthly_contribution: float = 0.0,
+    rebalance: str = "none",
+    seed: int = 42,
+) -> dict:
+    """Simulate forward prices for every asset jointly and aggregate into portfolio value.
+
+    prices        — historical close prices used for calibration (columns = tickers).
+    shares        — open shares per ticker; S_0 is the last close in `prices`.
+    method        — "block_bootstrap": resample blocks of whole days of the joint
+                    log-return matrix (keeps cross-correlation and some vol clustering);
+                    "gbm": correlated normal shocks via Cholesky of the sample covariance;
+                    "student_t": same covariance, multivariate-t shocks (fat tails).
+    mu_override   — expected annual growth (CAGR, decimal) per ticker; replaces the
+                    historical drift of that asset.
+    vol_mult      — scales deviations around the drift (1.0 = historical volatility).
+    monthly_contribution — cash added every 21 trading days, split by target weights.
+    rebalance     — "none" or "monthly" (back to the initial value weights every 21 days).
+
+    Returns a dict with tickers, s0, target weights, value_paths (n_sims, n_days+1),
+    asset_final (n_sims, n_assets), asset_pct (5 percentiles × n_days+1 × n_assets
+    for P5/P25/P50/P75/P95), invested (n_days+1,) and, for student_t, nu.
+    Simulation streams day by day, so memory is O(n_sims × n_days), not × n_assets.
+    """
+    if method not in FORWARD_METHODS:
+        raise ValueError(f"Unknown method {method!r}; expected one of {FORWARD_METHODS}")
+    if rebalance not in ("none", "monthly"):
+        raise ValueError(f"Unknown rebalance {rebalance!r}; expected 'none' or 'monthly'")
+
+    tickers = [t for t in shares if t in prices.columns and shares[t] > 0]
+    if not tickers:
+        raise ValueError("None of the open positions has price history.")
+    px = prices[tickers].dropna()
+    log_ret = np.log(px / px.shift(1)).dropna().to_numpy()
+    n_obs, n_assets = log_ret.shape
+    if n_obs < max(30, block_size + 1):
+        raise ValueError(f"Not enough common price history ({n_obs} days) to calibrate.")
+
+    s0 = px.iloc[-1].to_numpy(dtype=float)
+    holdings0 = np.array([shares[t] for t in tickers], dtype=float)
+    v0 = float(holdings0 @ s0)
+    w_target = holdings0 * s0 / v0
+
+    # Daily log drift per asset: historical, optionally replaced by the user's CAGR.
+    mu_hist = log_ret.mean(0)
+    mu = mu_hist.copy()
+    for j, t in enumerate(tickers):
+        if mu_override and t in mu_override and mu_override[t] is not None:
+            mu[j] = np.log1p(mu_override[t]) / 252
+    resid = log_ret - mu_hist  # de-meaned history, reused by every method
+
+    rng = np.random.default_rng(seed)
+    nu = None
+    if method == "block_bootstrap":
+        n_blocks = int(np.ceil(n_days / block_size))
+        starts = rng.integers(0, n_obs - block_size + 1, size=(n_sims, n_blocks))
+        day_idx = (starts[..., None] + np.arange(block_size)).reshape(n_sims, -1)[:, :n_days]
+    else:
+        cov = np.atleast_2d(np.cov(resid, rowvar=False))
+        chol = np.linalg.cholesky(cov + 1e-12 * np.eye(n_assets))
+        if method == "student_t":
+            nu = _student_t_dof(log_ret)
+            t_scale = np.sqrt((nu - 2) / nu)  # unit variance, so cov is preserved
+
+    log_price = np.tile(np.log(s0), (n_sims, 1))   # (S, A)
+    holdings = np.tile(holdings0, (n_sims, 1))     # (S, A)
+    value_paths = np.empty((n_sims, n_days + 1))
+    value_paths[:, 0] = v0
+    invested = np.empty(n_days + 1)
+    invested[0] = v0
+    pct_levels = [5, 25, 50, 75, 95]
+    asset_pct = np.empty((len(pct_levels), n_days + 1, n_assets))
+    asset_pct[:, 0, :] = s0
+
+    for d in range(1, n_days + 1):
+        if method == "block_bootstrap":
+            shock = resid[day_idx[:, d - 1]]
+        else:
+            shock = rng.standard_normal((n_sims, n_assets))
+            if method == "student_t":
+                w = rng.chisquare(nu, size=(n_sims, 1)) / nu
+                shock = shock / np.sqrt(w) * t_scale
+            shock = shock @ chol.T
+        log_price += mu + vol_mult * shock
+        price = np.exp(log_price)
+        invested[d] = invested[d - 1]
+
+        if d % _TRADING_DAYS_PER_MONTH == 0 and (monthly_contribution or rebalance == "monthly"):
+            value = (holdings * price).sum(1, keepdims=True) + monthly_contribution
+            invested[d] += monthly_contribution
+            if rebalance == "monthly":
+                holdings = value * w_target / price
+            else:
+                holdings = holdings + monthly_contribution * w_target / price
+
+        value_paths[:, d] = (holdings * price).sum(1)
+        asset_pct[:, d, :] = np.percentile(price, pct_levels, axis=0)
+
+    return {
+        "tickers": tickers,
+        "s0": s0,
+        "weights": w_target,
+        "value_paths": value_paths,
+        "asset_final": price,
+        "asset_pct": asset_pct,
+        "invested": invested,
+        "nu": nu,
+    }
+
+
+def forward_summary(value_paths: np.ndarray, invested: np.ndarray, confidence: float = 0.95) -> dict:
+    """Summary of a forward simulation, in currency, against the capital invested."""
+    final = value_paths[:, -1]
+    pnl = final - invested[-1]
+    q = np.percentile(pnl, (1 - confidence) * 100)
+    running_peak = np.maximum.accumulate(value_paths, axis=1)
+    path_mdd = (value_paths / running_peak - 1).min(axis=1)
+    return {
+        "percentiles": dict(zip(["P5", "P25", "P50", "P75", "P95"],
+                                np.percentile(final, [5, 25, 50, 75, 95]))),
+        "mean": float(final.mean()),
+        "prob_loss": float((pnl < 0).mean()),
+        "var": float(-q),
+        "cvar": float(-pnl[pnl <= q].mean()),
+        "median_max_drawdown": float(np.median(path_mdd)),
+        "p95_max_drawdown": float(np.percentile(path_mdd, 5)),
+    }
