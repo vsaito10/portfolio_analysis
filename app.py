@@ -1,6 +1,6 @@
+import json
 from datetime import date, datetime, timedelta, timezone
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -60,6 +60,16 @@ MIN_COMPUTABLE_OBSERVATIONS = 30
 
 
 # ---------------------------------------------------------------------------
+# Dark-theme palette constants (matches .streamlit/config.toml dark base)
+# ---------------------------------------------------------------------------
+_CLR_POS = "#4ade80"
+_CLR_NEG = "#f87171"
+_CLR_WARN = "#fbbf24"
+_CLR_MUTED = "#94a3b8"
+_CLR_REF = "rgba(250,250,250,0.40)"
+
+
+# ---------------------------------------------------------------------------
 # Date helper
 # ---------------------------------------------------------------------------
 def today() -> date:
@@ -72,35 +82,180 @@ def today() -> date:
 
 
 # ---------------------------------------------------------------------------
+# Cached data & simulation helpers
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_close_prices(tickers: tuple[str, ...], start: str, end: str) -> pd.DataFrame:
+    px = get_close_prices(list(tickers), start, end)
+    if isinstance(px.columns, pd.MultiIndex):
+        px.columns = px.columns.get_level_values(0)
+    return px
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_forward_sim(prices, shares, n_sims, n_days, method, block_size,
+                        mu_override, vol_mult, contribution, rebalance):
+    return simulate_forward_prices(
+        prices, shares, n_sims, n_days, method=method, block_size=block_size,
+        mu_override=mu_override, vol_mult=vol_mult,
+        monthly_contribution=contribution, rebalance=rebalance,
+    )
+
+
+def _detect_currency(tickers) -> str:
+    """Return 'R$' when all non-empty tickers are B3 (.SA), otherwise '$'."""
+    t_list = [t for t in tickers if t]
+    return "R$" if t_list and all(t.upper().endswith(".SA") for t in t_list) else "$"
+
+
+def _txn_sort_key(p: dict) -> tuple[str, int]:
+    """Chronological sort key; buys precede sells on the same date."""
+    return (p["date"], 0 if p.get("type", "buy") == "buy" else 1)
+
+
+def _validate_imported_portfolios(raw: object) -> dict[str, list[dict]]:
+    """Validate and normalise a JSON portfolio payload."""
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("O arquivo JSON deve conter um objeto {nome_carteira: [transações]}.")
+    cleaned: dict[str, list[dict]] = {}
+    for name, txns in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Nome de carteira inválido no arquivo.")
+        if not isinstance(txns, list):
+            raise ValueError(f"A carteira '{name}' deve conter uma lista de transações.")
+        parsed: list[dict] = []
+        for idx, item in enumerate(txns, start=1):
+            if not isinstance(item, dict):
+                raise ValueError(f"Transação #{idx} em '{name}' não é um objeto válido.")
+            ticker = str(item.get("ticker", "")).strip().upper()
+            tx_date = str(item.get("date", "")).strip()
+            tx_type = str(item.get("type", "buy")).strip().lower()
+            if not ticker or not tx_date or tx_type not in ("buy", "sell"):
+                raise ValueError(f"Transação #{idx} em '{name}' possui campos inválidos.")
+            try:
+                pd.Timestamp(tx_date)
+                shares = float(item["shares"])
+                price = float(item["price"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"Transação #{idx} em '{name}' possui valores numéricos/data inválidos.") from exc
+            if shares <= 0 or price <= 0:
+                raise ValueError(f"Transação #{idx} em '{name}' deve ter quantidade e preço positivos.")
+            total = float(item.get("total", round(shares * price, 2)))
+            parsed.append({
+                "type": tx_type,
+                "ticker": ticker,
+                "date": pd.Timestamp(tx_date).strftime("%Y-%m-%d"),
+                "shares": shares,
+                "price": price,
+                "total": round(total, 2),
+            })
+        cleaned[name.strip()] = parsed
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
 # Page config
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="Portfolio Analyser", page_icon="📈", layout="wide")
 st.title("📈 Portfolio Analyser")
 
 # ---------------------------------------------------------------------------
-# Sidebar — analysis settings only
-# ---------------------------------------------------------------------------
-st.sidebar.header("Settings")
-start_date  = st.sidebar.date_input("Start date", value=date(2023, 1, 1))
-end_date    = st.sidebar.date_input("End date",   value=today())
-benchmark   = st.sidebar.text_input("Benchmark ticker", value="SPY")
-rfr         = st.sidebar.number_input("Risk-free rate (%)", value=4.0, step=0.25) / 100
-roll_window = st.sidebar.number_input("Rolling vol. window (days)", min_value=5, max_value=252, value=21, step=1)
-mc_sims     = st.sidebar.number_input("Monte Carlo simulations", min_value=100, max_value=2000, value=500, step=100)
-mc_days     = st.sidebar.number_input("Monte Carlo horizon (days)", min_value=21, max_value=1260, value=252, step=21)
-
-# ---------------------------------------------------------------------------
-# Session state defaults
+# Session state defaults & deferred toast notifications
 # ---------------------------------------------------------------------------
 if "portfolios" not in st.session_state:
-    st.session_state.portfolios = {"My Portfolio": []}
+    st.session_state.portfolios = {"Minha Carteira": []}
+
+if _toast_msg := st.session_state.pop("_pending_toast", None):
+    st.toast(_toast_msg)
 
 # ---------------------------------------------------------------------------
-# Heatmap helpers (used in both Analysis and Stock Analysis tabs)
+# Sidebar — global settings & portfolio backup
 # ---------------------------------------------------------------------------
-_month_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-_col_labels = _month_labels + ["Ann.", "Cum."]
+with st.sidebar:
+    st.header("⚙️ Configurações")
+
+    _today = today()
+    period_preset = st.segmented_control(
+        "Período de análise",
+        ["YTD", "1A", "3A", "5A", "Custom"],
+        default="3A",
+        key="period_preset",
+    ) or "3A"
+
+    if period_preset == "YTD":
+        start_date = date(_today.year, 1, 1)
+        end_date = _today
+        st.caption(f"Janela: {start_date:%d/%m/%Y} → {end_date:%d/%m/%Y}")
+    elif period_preset == "1A":
+        start_date = _today - timedelta(days=365)
+        end_date = _today
+        st.caption(f"Janela: {start_date:%d/%m/%Y} → {end_date:%d/%m/%Y}")
+    elif period_preset == "3A":
+        start_date = _today - timedelta(days=3 * 365)
+        end_date = _today
+        st.caption(f"Janela: {start_date:%d/%m/%Y} → {end_date:%d/%m/%Y}")
+    elif period_preset == "5A":
+        start_date = _today - timedelta(days=5 * 365)
+        end_date = _today
+        st.caption(f"Janela: {start_date:%d/%m/%Y} → {end_date:%d/%m/%Y}")
+    else:
+        start_date = st.date_input("Data inicial", value=date(2023, 1, 1), key="sb_start_date")
+        end_date = st.date_input("Data final", value=_today, key="sb_end_date")
+
+    benchmark = st.text_input(
+        "Ticker do Benchmark", value="SPY", key="sb_benchmark",
+        help="Ex.: SPY, QQQ, ^BVSP, BOVA11.SA",
+    ).strip().upper()
+    rfr = st.number_input(
+        "Taxa livre de risco (% a.a.)", value=4.0, step=0.25, key="sb_rfr",
+    ) / 100
+
+    with st.expander("Parâmetros avançados", expanded=False):
+        roll_window = st.number_input(
+            "Janela de vol. móvel (pregões)", min_value=5, max_value=252,
+            value=21, step=1, key="sb_roll_window",
+        )
+        if st.button("🔄 Limpar cache de cotações", width="stretch"):
+            _cached_close_prices.clear()
+            _cached_forward_sim.clear()
+            st.session_state["_pending_toast"] = "Cache de cotações limpo."
+            st.rerun()
+
+    st.divider()
+    st.subheader("💾 Backup de Carteiras")
+    st.download_button(
+        "⬇️ Exportar JSON",
+        data=json.dumps(st.session_state.portfolios, indent=2, ensure_ascii=False),
+        file_name=f"portfolios_{_today:%Y%m%d}.json",
+        mime="application/json",
+        width="stretch",
+    )
+    with st.popover("⬆️ Importar JSON", width="stretch"):
+        uploaded = st.file_uploader("Selecione um arquivo .json", type=["json"], key="import_json_file")
+        import_mode = st.radio(
+            "Modo de importação",
+            ["Mesclar com existentes", "Substituir todas"],
+            key="import_json_mode",
+        )
+        if uploaded is not None and st.button("Importar carteiras", type="primary", width="stretch"):
+            try:
+                loaded = _validate_imported_portfolios(json.loads(uploaded.getvalue().decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                st.error(f"Arquivo inválido: {exc}")
+            else:
+                if import_mode == "Substituir todas":
+                    st.session_state.portfolios = loaded
+                else:
+                    st.session_state.portfolios.update(loaded)
+                st.session_state["_pending_toast"] = f"{len(loaded)} carteira(s) importada(s)."
+                st.rerun()
+
+# ---------------------------------------------------------------------------
+# Heatmap helpers
+# ---------------------------------------------------------------------------
+_month_labels = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun",
+                 "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
+_col_labels = _month_labels + ["Ano", "Acum."]
 
 def build_heatmap_pivot(daily_ret):
     monthly     = (1 + daily_ret).resample("ME").prod() - 1
@@ -112,17 +267,20 @@ def build_heatmap_pivot(daily_ret):
     annual = monthly_pct.groupby(monthly_pct.index.year).apply(
         lambda x: (1 + x / 100).prod() - 1
     ) * 100
-    pivot["Ann."] = annual
+    pivot["Ano"] = annual
     monthly_sorted = monthly_pct.sort_index()
     cum_factors = (1 + monthly_sorted / 100).cumprod()
     cum_by_year = cum_factors.groupby(cum_factors.index.year).last()
-    pivot["Cum."] = (cum_by_year - 1) * 100
+    pivot["Acum."] = (cum_by_year - 1) * 100
     return pivot
 
 def draw_heatmap_plotly(name, daily_ret):
     pivot = build_heatmap_pivot(daily_ret)
+    if pivot.empty:
+        st.caption(f"{name}: sem dados mensais disponíveis.")
+        return
     z     = pivot.values
-    text  = np.where(np.isnan(z), "", np.vectorize(lambda v: f"{v:.1f}%")(z))
+    text  = [["" if np.isnan(v) else f"{v:.1f}%" for v in row] for row in z]
     fig = go.Figure(go.Heatmap(
         z=z,
         x=_col_labels,
@@ -134,17 +292,17 @@ def draw_heatmap_plotly(name, daily_ret):
         text=text,
         texttemplate="%{text}",
         textfont={"size": 11},
-        colorbar={"title": "Return (%)"},
-        hovertemplate="Year: %{y}<br>Period: %{x}<br>Return: %{z:.2f}%<extra></extra>",
+        colorbar={"title": "Retorno (%)"},
+        hovertemplate="Ano: %{y}<br>Período: %{x}<br>Retorno: %{z:.2f}%<extra></extra>",
     ))
     fig.update_layout(
-        title={"text": f"{name} — Monthly Returns (%)", "font": {"size": 14}},
+        title={"text": f"{name} — Retornos Mensais (%)", "font": {"size": 14}},
         xaxis={"side": "bottom"},
         yaxis={"autorange": "reversed"},
         height=max(250, 60 * len(pivot.index) + 100),
         margin={"l": 60, "r": 60, "t": 60, "b": 40},
     )
-    st.plotly_chart(fig, width='stretch')
+    st.plotly_chart(fig, width="stretch")
 
 def _fan_chart(fig, x, paths, *, fill_rgb, path_color, median_color,
                row=None, col=None, show_legend=True, max_lines=None):
@@ -166,10 +324,10 @@ def _fan_chart(fig, x, paths, *, fill_rgb, path_color, median_color,
     fig.add_trace(go.Scatter(
         x=xs, y=ys, mode="lines",
         line={"color": path_color, "width": 0.5},
-        opacity=0.08, name="Simulations", showlegend=show_legend,
+        opacity=0.08, name="Simulações", showlegend=show_legend,
     ), **pos)
 
-    for hi, lo, alpha, label in [(p95, p5, 0.15, "5–95th pct"), (p75, p25, 0.30, "25–75th pct")]:
+    for hi, lo, alpha, label in [(p95, p5, 0.15, "Percentil 5–95"), (p75, p25, 0.30, "Percentil 25–75")]:
         fig.add_trace(go.Scatter(x=x_list, y=hi, mode="lines", line={"width": 0},
                                  showlegend=False), **pos)
         fig.add_trace(go.Scatter(x=x_list, y=lo, fill="tonexty",
@@ -178,52 +336,74 @@ def _fan_chart(fig, x, paths, *, fill_rgb, path_color, median_color,
 
     fig.add_trace(go.Scatter(x=x_list, y=p50, mode="lines",
                              line={"color": median_color, "width": 2},
-                             name="Median", showlegend=show_legend), **pos)
+                             name="Mediana", showlegend=show_legend), **pos)
     return p5, p50, p95
 
 
 # ---------------------------------------------------------------------------
 # Portfolio helpers
 # ---------------------------------------------------------------------------
-def _portfolio_weights(purchases: list[dict]) -> dict[str, float]:
-    """Derive normalised weights using remaining cost basis (net shares × avg buy price)."""
-    buy_shares: dict[str, float] = {}
-    buy_cost:   dict[str, float] = {}
-    sell_shares: dict[str, float] = {}
-    for p in purchases:
+def _summarize_positions(purchases: list[dict]) -> dict:
+    """Chronological average-cost position summary (open holdings + realized P&L)."""
+    pos_shares: dict[str, float] = {}
+    avg_cost:   dict[str, float] = {}
+    realized_pnl    = 0.0
+    cost_basis_sold = 0.0
+    total_bought    = 0.0
+    total_sold      = 0.0
+
+    for p in sorted(purchases, key=_txn_sort_key):
         t = p["ticker"]
         if p.get("type", "buy") == "buy":
-            buy_shares[t] = buy_shares.get(t, 0.0) + p["shares"]
-            buy_cost[t]   = buy_cost.get(t, 0.0)   + p["total"]
+            total_bought += p["total"]
+            prev_s = pos_shares.get(t, 0.0)
+            prev_c = avg_cost.get(t, 0.0) if prev_s > 1e-9 else 0.0
+            new_s  = prev_s + p["shares"]
+            avg_cost[t]   = (prev_s * prev_c + p["total"]) / new_s if new_s > 0 else 0.0
+            pos_shares[t] = new_s
         else:
-            sell_shares[t] = sell_shares.get(t, 0.0) + p["shares"]
-    net: dict[str, float] = {}
-    for t, bs in buy_shares.items():
-        ns = bs - sell_shares.get(t, 0.0)
-        if ns > 0 and bs > 0:
-            net[t] = ns * (buy_cost[t] / bs)
+            total_sold += p["total"]
+            avg = avg_cost.get(t, 0.0)
+            realized_pnl    += (p["price"] - avg) * p["shares"]
+            cost_basis_sold += avg * p["shares"]
+            rem = pos_shares.get(t, 0.0) - p["shares"]
+            pos_shares[t] = rem if rem > 1e-9 else 0.0
+            if pos_shares[t] == 0.0:
+                avg_cost[t] = 0.0
+
+    net_shares = {t: s for t, s in pos_shares.items() if s > 1e-9}
+    open_avg   = {t: avg_cost[t] for t in net_shares}
+    cost_basis = {t: net_shares[t] * open_avg[t] for t in net_shares}
+    return {
+        "net_shares":      net_shares,
+        "avg_cost":        open_avg,
+        "cost_basis":      cost_basis,
+        "realized_pnl":    realized_pnl,
+        "cost_basis_sold": cost_basis_sold,
+        "total_bought":    total_bought,
+        "total_sold":      total_sold,
+    }
+
+
+def _portfolio_weights(purchases: list[dict]) -> dict[str, float]:
+    """Derive normalised weights using remaining cost basis (net shares × avg buy price)."""
+    net = _summarize_positions(purchases)["cost_basis"]
     s = sum(net.values())
     return {t: v / s for t, v in net.items()} if s > 0 else {}
 
 
 def _net_shares(purchases: list[dict]) -> dict[str, float]:
     """Net open shares per ticker (buys − sells)."""
-    net: dict[str, float] = {}
-    for p in purchases:
-        sign = 1.0 if p.get("type", "buy") == "buy" else -1.0
-        net[p["ticker"]] = net.get(p["ticker"], 0.0) + sign * p["shares"]
-    return {t: s for t, s in net.items() if s > 1e-9}
+    return _summarize_positions(purchases)["net_shares"]
 
 
 def _close_price_on(ticker: str, date_str: str) -> float | None:
     """Close price of `ticker` on the first trading day on/after `date_str`."""
     end = (pd.Timestamp(date_str) + timedelta(days=10)).strftime("%Y-%m-%d")
     try:
-        px = get_close_prices([ticker], date_str, end)
+        px = _cached_close_prices((ticker,), date_str, end)
     except PRICE_FETCH_ERRORS:
         return None
-    if isinstance(px.columns, pd.MultiIndex):
-        px.columns = px.columns.get_level_values(0)
     if ticker in px.columns:
         s = px[ticker].dropna()
         if not s.empty:
@@ -234,427 +414,481 @@ def _close_price_on(ticker: str, date_str: str) -> float | None:
 # Tabs
 # ---------------------------------------------------------------------------
 tab_builder, tab_analysis, tab_forward = st.tabs(
-    ["Portfolio Builder", "Analysis", "Forward Simulator"]
+    ["🗂️ Montar Carteiras", "📊 Análise", "🔮 Simulador Futuro"]
 )
 
 # ===========================================================================
-# TAB 1 — Portfolio Builder
+# TAB 1 — Montar Carteiras
 # ===========================================================================
 with tab_builder:
-    st.header("Build your portfolios")
-
-    # --- Add / remove portfolios ---
-    col_add, col_del = st.columns(2)
-    with col_add:
-        new_name = st.text_input("New portfolio name", placeholder="e.g. Balanced")
-        if st.button("Add portfolio", width='stretch') and new_name:
-            if new_name not in st.session_state.portfolios:
-                st.session_state.portfolios[new_name] = []
-                st.rerun()
+    hdr_l, hdr_add, hdr_del, hdr_run = st.columns([3, 1.2, 1.3, 1.4], vertical_alignment="center")
+    with hdr_l:
+        st.header("Monte suas carteiras")
+    with hdr_add:
+        with st.popover("➕ Nova carteira", width="stretch"):
+            new_name = st.text_input("Nome da carteira", placeholder="Ex.: Balanceada", key="new_port_name").strip()
+            if st.button("Criar", type="primary", width="stretch", key="btn_create_port"):
+                if not new_name:
+                    st.warning("Informe um nome.")
+                elif new_name in st.session_state.portfolios:
+                    st.warning("Já existe uma carteira com esse nome.")
+                else:
+                    st.session_state.portfolios[new_name] = []
+                    st.session_state["_pending_toast"] = f"Carteira '{new_name}' criada."
+                    st.rerun()
+    with hdr_del:
+        with st.popover("🗑️ Remover", width="stretch"):
+            if not st.session_state.portfolios:
+                st.caption("Nenhuma carteira para remover.")
             else:
-                st.warning("Name already exists.")
-    with col_del:
-        del_name = st.selectbox("Remove portfolio", ["—"] + list(st.session_state.portfolios))
-        if st.button("Remove portfolio", width='stretch') and del_name != "—":
-            st.session_state.portfolios.pop(del_name, None)
+                del_name = st.selectbox(
+                    "Carteira a remover", list(st.session_state.portfolios), key="del_port_sel",
+                )
+                st.warning(f"Todas as transações de **{del_name}** serão apagadas.")
+                if st.button("Confirmar remoção", type="primary", width="stretch", key="btn_del_port"):
+                    st.session_state.portfolios.pop(del_name, None)
+                    st.session_state["_pending_toast"] = f"Carteira '{del_name}' removida."
+                    st.rerun()
+    with hdr_run:
+        if st.button("▶ Executar Análise", type="primary", width="stretch", key="btn_run_top"):
+            st.session_state["run_analysis"] = True
+            st.session_state["_pending_toast"] = "Análise pronta — abra a aba 📊 Análise."
             st.rerun()
 
-    st.divider()
-
     if not st.session_state.portfolios:
-        st.info("No portfolios yet — add one above.")
+        st.info("Nenhuma carteira cadastrada — clique em **➕ Nova carteira** acima.")
     else:
         port_tabs = st.tabs(list(st.session_state.portfolios.keys()))
         for ptab, port_name in zip(port_tabs, list(st.session_state.portfolios.keys())):
             with ptab:
                 purchases = st.session_state.portfolios[port_name]
+                cur_sym = _detect_currency(p["ticker"] for p in purchases)
+                open_positions = _net_shares(purchases)
 
-                # ── Input mode selector ──────────────────────────────────────
-                mode = st.radio(
-                    "Input mode",
-                    ["Detailed", "Simple"],
-                    horizontal=True,
-                    key=f"mode_{port_name}",
-                    help=(
-                        "Detailed: enter shares, price and date for each buy/sell. "
-                        "Simple: enter just a ticker and a date — the app fetches the "
-                        "close price on that date and invests a fixed amount per position."
-                    ),
-                )
-                st.divider()
+                # ── Unified Buy / Sell transaction entry ─────────────────────
+                with st.container(border=True):
+                    top_l, top_r = st.columns([1.2, 1.2])
+                    with top_l:
+                        op_type = st.segmented_control(
+                            "Operação",
+                            ["Compra", "Venda"],
+                            default="Compra",
+                            key=f"op_{port_name}",
+                        ) or "Compra"
+                    with top_r:
+                        mode = st.segmented_control(
+                            "Modo de entrada",
+                            ["Detalhado", "Simples"],
+                            default="Detalhado",
+                            key=f"mode_{port_name}",
+                            help=(
+                                "Detalhado: informe quantidade, preço e data. "
+                                "Simples: informe apenas ticker e data — o app busca o "
+                                "fechamento na data e aplica um valor fixo (ou encerra a posição)."
+                            ),
+                        ) or "Detalhado"
 
-                if mode == "Detailed":
-                    # ── Add purchase form ────────────────────────────────────
-                    st.markdown("#### Add Purchase")
-                    r1c1, r1c2 = st.columns([2, 2])
-                    with r1c1:
-                        new_ticker = st.text_input(
-                            "Ticker", key=f"tick_{port_name}", placeholder="e.g. AAPL",
-                        ).upper().strip()
-                    with r1c2:
-                        new_date = st.date_input(
-                            "Purchase date", key=f"date_{port_name}", value=today(),
-                        )
-
-                    r2c1, r2c2, r2c3 = st.columns([2, 2, 2])
-                    with r2c1:
-                        new_shares = st.number_input(
-                            "Number of shares", key=f"shares_{port_name}",
-                            min_value=0.0001, value=1.0, step=1.0, format="%.4g",
-                        )
-                    with r2c2:
-                        new_price = st.number_input(
-                            "Price per share", key=f"price_{port_name}",
-                            min_value=0.0001, value=100.0, step=0.01, format="%.2f",
-                        )
-                    with r2c3:
-                        st.metric("Total invested", f"${new_shares * new_price:,.2f}")
-
-                    if st.button("Add Purchase", key=f"add_{port_name}", width='stretch') \
-                            and new_ticker:
-                        purchases.append({
-                            "type":   "buy",
-                            "ticker": new_ticker,
-                            "date":   new_date.strftime("%Y-%m-%d"),
-                            "shares": new_shares,
-                            "price":  new_price,
-                            "total":  round(new_shares * new_price, 2),
-                        })
-                        st.rerun()
-
-                    st.divider()
-
-                    # ── Add sale form ────────────────────────────────────────
-                    st.markdown("#### Add Sale")
-                    s1c1, s1c2 = st.columns([2, 2])
-                    with s1c1:
-                        sell_ticker = st.text_input(
-                            "Ticker", key=f"sell_tick_{port_name}", placeholder="e.g. AAPL",
-                        ).upper().strip()
-                    with s1c2:
-                        sell_date = st.date_input(
-                            "Sale date", key=f"sell_date_{port_name}", value=today(),
-                        )
-
-                    s2c1, s2c2, s2c3 = st.columns([2, 2, 2])
-                    with s2c1:
-                        sell_shares = st.number_input(
-                            "Number of shares", key=f"sell_shares_{port_name}",
-                            min_value=0.0001, value=1.0, step=1.0, format="%.4g",
-                        )
-                    with s2c2:
-                        sell_price = st.number_input(
-                            "Sale price per share", key=f"sell_price_{port_name}",
-                            min_value=0.0001, value=100.0, step=0.01, format="%.2f",
-                        )
-                    with s2c3:
-                        st.metric("Total received", f"${sell_shares * sell_price:,.2f}")
-
-                    if st.button("Add Sale", key=f"addsell_{port_name}", width='stretch') \
-                            and sell_ticker:
-                        purchases.append({
-                            "type":   "sell",
-                            "ticker": sell_ticker,
-                            "date":   sell_date.strftime("%Y-%m-%d"),
-                            "shares": sell_shares,
-                            "price":  sell_price,
-                            "total":  round(sell_shares * sell_price, 2),
-                        })
-                        st.rerun()
-
-                else:
-                    # ── Simple mode: ticker + date only ──────────────────────
-                    st.markdown("#### Add Position (simple)")
-                    st.caption(
-                        "Enter a ticker and a date. The app fetches the close price "
-                        "on that date and buys the configured amount per position."
-                    )
-                    invest_amt = st.number_input(
-                        "Investment per position ($)", key=f"simp_amt_{port_name}",
-                        min_value=0.01, value=5000.0, step=100.0, format="%.2f",
-                    )
-
-                    sp1, sp2 = st.columns([2, 2])
-                    with sp1:
-                        simp_ticker = st.text_input(
-                            "Ticker", key=f"simp_tick_{port_name}", placeholder="e.g. AAPL",
-                        ).upper().strip()
-                    with sp2:
-                        simp_date = st.date_input(
-                            "Start date", key=f"simp_date_{port_name}", value=today(),
-                        )
-
-                    if st.button("Add Position", key=f"simp_add_{port_name}", width='stretch') \
-                            and simp_ticker:
-                        with st.spinner(f"Fetching {simp_ticker} price…"):
-                            px = _close_price_on(simp_ticker, simp_date.strftime("%Y-%m-%d"))
-                        if px is None or px <= 0:
-                            st.error(
-                                f"Could not fetch a price for {simp_ticker} on/after "
-                                f"{simp_date:%Y-%m-%d}. Check the ticker and date."
+                    if mode == "Detalhado":
+                        if op_type == "Compra":
+                            c1, c2, c3, c4, c5 = st.columns([1.6, 1.4, 1.2, 1.3, 1.2], vertical_alignment="bottom")
+                            new_ticker = c1.text_input(
+                                "Ticker", key=f"tick_{port_name}", placeholder="Ex.: AAPL ou PETR4.SA",
+                            ).upper().strip()
+                            new_date = c2.date_input("Data", key=f"date_{port_name}", value=today())
+                            new_shares = c3.number_input(
+                                "Quantidade", key=f"shares_{port_name}",
+                                min_value=0.0001, value=1.0, step=1.0, format="%.4g",
                             )
+                            new_price = c4.number_input(
+                                f"Preço ({cur_sym})", key=f"price_{port_name}",
+                                min_value=0.0001, value=100.0, step=0.01, format="%.2f",
+                            )
+                            c5.metric("Total", f"{cur_sym}{new_shares * new_price:,.2f}")
+                            if st.button("➕ Registrar Compra", key=f"add_{port_name}",
+                                         type="primary", width="stretch") and new_ticker:
+                                purchases.append({
+                                    "type":   "buy",
+                                    "ticker": new_ticker,
+                                    "date":   new_date.strftime("%Y-%m-%d"),
+                                    "shares": new_shares,
+                                    "price":  new_price,
+                                    "total":  round(new_shares * new_price, 2),
+                                })
+                                st.rerun()
                         else:
-                            shares = invest_amt / px
-                            purchases.append({
-                                "type":   "buy",
-                                "ticker": simp_ticker,
-                                "date":   simp_date.strftime("%Y-%m-%d"),
-                                "shares": shares,
-                                "price":  round(px, 4),
-                                "total":  round(shares * px, 2),
-                            })
-                            st.success(
-                                f"Bought ${invest_amt:,.2f} of {simp_ticker} "
-                                f"({shares:.4g} shares @ ${px:,.2f})."
+                            if not open_positions:
+                                st.info("Nenhuma posição em aberto para vender.")
+                            else:
+                                c1, c2, c3, c4, c5 = st.columns([1.6, 1.4, 1.2, 1.3, 1.2], vertical_alignment="bottom")
+                                sell_ticker = c1.selectbox(
+                                    "Ativo em aberto",
+                                    options=list(open_positions.keys()),
+                                    format_func=lambda t, pos=open_positions: f"{t} ({pos.get(t, 0.0):.4g} disp.)",
+                                    key=f"sell_tick_{port_name}",
+                                )
+                                sell_date = c2.date_input("Data da venda", key=f"sell_date_{port_name}", value=today())
+                                sell_shares = c3.number_input(
+                                    "Quantidade", key=f"sell_shares_{port_name}",
+                                    min_value=0.0001, value=min(1.0, float(open_positions[sell_ticker])),
+                                    step=1.0, format="%.4g",
+                                )
+                                sell_price = c4.number_input(
+                                    f"Preço ({cur_sym})", key=f"sell_price_{port_name}",
+                                    min_value=0.0001, value=100.0, step=0.01, format="%.2f",
+                                )
+                                c5.metric("Total recebido", f"{cur_sym}{sell_shares * sell_price:,.2f}")
+                                if st.button("➖ Registrar Venda", key=f"addsell_{port_name}",
+                                             type="primary", width="stretch"):
+                                    open_qty = open_positions.get(sell_ticker, 0.0)
+                                    if sell_shares > open_qty + 1e-9:
+                                        st.error(
+                                            f"Não é possível vender {sell_shares:g} ações de {sell_ticker} "
+                                            f"(apenas {open_qty:.4g} em aberto)."
+                                        )
+                                    else:
+                                        purchases.append({
+                                            "type":   "sell",
+                                            "ticker": sell_ticker,
+                                            "date":   sell_date.strftime("%Y-%m-%d"),
+                                            "shares": sell_shares,
+                                            "price":  sell_price,
+                                            "total":  round(sell_shares * sell_price, 2),
+                                        })
+                                        st.rerun()
+                    else:
+                        # ── Simple mode ──────────────────────────────────────
+                        if op_type == "Compra":
+                            sp1, sp2, sp3, sp4 = st.columns([1.8, 1.4, 1.4, 1.2], vertical_alignment="bottom")
+                            simp_ticker = sp1.text_input(
+                                "Ticker", key=f"simp_tick_{port_name}", placeholder="Ex.: AAPL ou PETR4.SA",
+                            ).upper().strip()
+                            simp_date = sp2.date_input("Data", key=f"simp_date_{port_name}", value=today())
+                            invest_amt = sp3.number_input(
+                                f"Valor por posição ({cur_sym})", key=f"simp_amt_{port_name}",
+                                min_value=0.01, value=5000.0, step=100.0, format="%.2f",
                             )
-                            st.rerun()
-
-                    st.divider()
-
-                    # ── Simple sale: sell full position by ticker + date ─────
-                    st.markdown("#### Close Position (simple)")
-                    st.caption(
-                        "Select an open position and a date. The app sells all its "
-                        "shares at the close price on that date."
-                    )
-                    open_positions = _net_shares(purchases)
-                    ss1, ss2 = st.columns([2, 2])
-                    with ss1:
-                        simp_sell_ticker = st.selectbox(
-                            "Position to close", ["—"] + list(open_positions.keys()),
-                            key=f"simp_sell_tick_{port_name}",
-                        )
-                    with ss2:
-                        simp_sell_date = st.date_input(
-                            "Sale date", key=f"simp_sell_date_{port_name}", value=today(),
-                        )
-
-                    if st.button("Close Position", key=f"simp_sell_{port_name}", width='stretch') \
-                            and simp_sell_ticker != "—":
-                        with st.spinner(f"Fetching {simp_sell_ticker} price…"):
-                            px = _close_price_on(simp_sell_ticker, simp_sell_date.strftime("%Y-%m-%d"))
-                        if px is None or px <= 0:
-                            st.error(
-                                f"Could not fetch a price for {simp_sell_ticker} on/after "
-                                f"{simp_sell_date:%Y-%m-%d}. Check the date."
-                            )
+                            add_clicked = sp4.button("➕ Comprar", key=f"simp_add_{port_name}",
+                                                     type="primary", width="stretch")
+                            if add_clicked and simp_ticker:
+                                with st.spinner(f"Buscando fechamento de {simp_ticker}…"):
+                                    px = _close_price_on(simp_ticker, simp_date.strftime("%Y-%m-%d"))
+                                if px is None or px <= 0:
+                                    st.error(
+                                        f"Não foi possível obter preço de {simp_ticker} em/após "
+                                        f"{simp_date:%Y-%m-%d}. Verifique o ticker e a data."
+                                    )
+                                else:
+                                    shares = invest_amt / px
+                                    purchases.append({
+                                        "type":   "buy",
+                                        "ticker": simp_ticker,
+                                        "date":   simp_date.strftime("%Y-%m-%d"),
+                                        "shares": shares,
+                                        "price":  round(px, 4),
+                                        "total":  round(shares * px, 2),
+                                    })
+                                    _sym = _detect_currency([*(p["ticker"] for p in purchases)])
+                                    st.session_state["_pending_toast"] = (
+                                        f"Compra registrada: {_sym}{invest_amt:,.2f} em {simp_ticker} "
+                                        f"({shares:.4g} un. @ {_sym}{px:,.2f})."
+                                    )
+                                    st.rerun()
                         else:
-                            shares = open_positions[simp_sell_ticker]
-                            purchases.append({
-                                "type":   "sell",
-                                "ticker": simp_sell_ticker,
-                                "date":   simp_sell_date.strftime("%Y-%m-%d"),
-                                "shares": shares,
-                                "price":  round(px, 4),
-                                "total":  round(shares * px, 2),
-                            })
-                            st.success(
-                                f"Sold {shares:.4g} shares of {simp_sell_ticker} "
-                                f"@ ${px:,.2f} (${shares * px:,.2f})."
-                            )
-                            st.rerun()
+                            if not open_positions:
+                                st.info("Nenhuma posição em aberto para encerrar.")
+                            else:
+                                ss1, ss2, ss3 = st.columns([2, 1.5, 1.3], vertical_alignment="bottom")
+                                simp_sell_ticker = ss1.selectbox(
+                                    "Posição para encerrar (100%)",
+                                    options=list(open_positions.keys()),
+                                    format_func=lambda t, pos=open_positions: f"{t} ({pos.get(t, 0.0):.4g} un.)",
+                                    key=f"simp_sell_tick_{port_name}",
+                                )
+                                simp_sell_date = ss2.date_input(
+                                    "Data da venda", key=f"simp_sell_date_{port_name}", value=today(),
+                                )
+                                if ss3.button("➖ Encerrar posição", key=f"simp_sell_{port_name}",
+                                              type="primary", width="stretch"):
+                                    with st.spinner(f"Buscando fechamento de {simp_sell_ticker}…"):
+                                        px = _close_price_on(simp_sell_ticker, simp_sell_date.strftime("%Y-%m-%d"))
+                                    if px is None or px <= 0:
+                                        st.error(
+                                            f"Não foi possível obter preço de {simp_sell_ticker} em/após "
+                                            f"{simp_sell_date:%Y-%m-%d}. Verifique a data."
+                                        )
+                                    else:
+                                        shares = open_positions[simp_sell_ticker]
+                                        purchases.append({
+                                            "type":   "sell",
+                                            "ticker": simp_sell_ticker,
+                                            "date":   simp_sell_date.strftime("%Y-%m-%d"),
+                                            "shares": shares,
+                                            "price":  round(px, 4),
+                                            "total":  round(shares * px, 2),
+                                        })
+                                        st.session_state["_pending_toast"] = (
+                                            f"Posição encerrada: {shares:.4g} un. de {simp_sell_ticker} "
+                                            f"@ {cur_sym}{px:,.2f} ({cur_sym}{shares * px:,.2f})."
+                                        )
+                                        st.rerun()
 
-                st.divider()
-
-                # ── Allocation summary + pie ─────────────────────────────────
+                # ── Allocation summary + donut ───────────────────────────────
                 if not purchases:
-                    st.info("No transactions yet — add one above.")
+                    st.info("Nenhuma transação registrada ainda — adicione uma compra acima.")
                 else:
-                    head_l, head_r = st.columns([4, 1])
+                    head_l, head_r = st.columns([4, 1.2], vertical_alignment="center")
                     with head_l:
-                        st.markdown("#### Allocation (net open positions)")
+                        st.markdown("#### Alocação (posições em aberto)")
                     with head_r:
-                        if st.button("🗑️ Reset portfolio", key=f"reset_{port_name}",
-                                     width='stretch', help="Remove all transactions from this portfolio"):
-                            st.session_state.portfolios[port_name] = []
-                            st.rerun()
-                    _buy_s: dict[str, float] = {}
-                    _buy_c: dict[str, float] = {}
-                    _sell_s: dict[str, float] = {}
-                    for p in purchases:
-                        t = p["ticker"]
-                        if p.get("type", "buy") == "buy":
-                            _buy_s[t] = _buy_s.get(t, 0.0) + p["shares"]
-                            _buy_c[t] = _buy_c.get(t, 0.0) + p["total"]
-                        else:
-                            _sell_s[t] = _sell_s.get(t, 0.0) + p["shares"]
-                    totals_by_ticker: dict[str, float] = {}
-                    net_shares_by_ticker: dict[str, float] = {}
-                    avg_price_by_ticker: dict[str, float] = {}
-                    for t, bs in _buy_s.items():
-                        ns = bs - _sell_s.get(t, 0.0)
-                        if ns > 0 and bs > 0:
-                            avg = _buy_c[t] / bs
-                            totals_by_ticker[t]     = ns * avg
-                            net_shares_by_ticker[t] = ns
-                            avg_price_by_ticker[t]  = avg
-                    total_portfolio = sum(totals_by_ticker.values())
+                        with st.popover("🗑️ Limpar carteira", width="stretch"):
+                            st.warning(f"Remover todas as transações de **{port_name}**?")
+                            if st.button("Confirmar limpeza", key=f"reset_{port_name}",
+                                         type="primary", width="stretch"):
+                                st.session_state.portfolios[port_name] = []
+                                st.session_state["_pending_toast"] = f"Transações de '{port_name}' removidas."
+                                st.rerun()
+
+                    summary = _summarize_positions(purchases)
+                    totals_by_ticker     = summary["cost_basis"]
+                    net_shares_by_ticker = summary["net_shares"]
+                    avg_price_by_ticker  = summary["avg_cost"]
+                    total_portfolio      = sum(totals_by_ticker.values())
 
                     if totals_by_ticker:
-                        # Fetch latest close price for open tickers
-                        open_tickers = list(totals_by_ticker.keys())
+                        # Fetch latest close price for open tickers (cached)
+                        open_tickers = tuple(sorted(totals_by_ticker.keys()))
                         latest_prices: dict[str, float] = {}
                         _price_start = (today() - timedelta(days=7)).strftime("%Y-%m-%d")
-                        _price_end   = today().strftime("%Y-%m-%d")
+                        _price_end   = (today() + timedelta(days=1)).strftime("%Y-%m-%d")
                         try:
-                            with st.spinner("Fetching latest prices…"):
-                                _px = get_close_prices(open_tickers, _price_start, _price_end)
+                            with st.spinner("Buscando últimas cotações…"):
+                                _px = _cached_close_prices(open_tickers, _price_start, _price_end)
                             for t in open_tickers:
                                 if t in _px.columns and not _px[t].dropna().empty:
                                     latest_prices[t] = float(_px[t].dropna().iloc[-1])
                         except PRICE_FETCH_ERRORS:
                             pass  # latest_prices stays empty; column shows N/A
 
-                        left, right = st.columns([3, 2])
+                        left, right = st.columns([3.2, 1.8])
                         with left:
                             alloc_rows = []
                             for t, v in sorted(totals_by_ticker.items(), key=lambda x: -x[1]):
                                 avg = avg_price_by_ticker[t]
                                 cur = latest_prices.get(t)
-                                ret = ((cur - avg) / avg * 100) if cur else None
+                                ret = ((cur - avg) / avg * 100) if (cur is not None and avg > 0) else None
                                 alloc_rows.append({
-                                    "Ticker":        t,
-                                    "Shares":        round(net_shares_by_ticker[t], 2),
-                                    "Avg Buy ($)":   avg,
-                                    "Net Value ($)": v,
-                                    "Weight (%)":    v / total_portfolio * 100,
-                                    "Last ($)":      cur,
-                                    "Return (%)":    ret,
+                                    "Ticker":                  t,
+                                    "Qtd.":                    round(net_shares_by_ticker[t], 4),
+                                    f"Preço Médio ({cur_sym})": avg,
+                                    f"Custo Base ({cur_sym})":  v,
+                                    "Peso (%)":                v / total_portfolio * 100,
+                                    f"Último ({cur_sym})":     cur,
+                                    "Retorno (%)":             ret,
                                 })
 
                             def _color_return(val):
-                                if isinstance(val, (int, float)):
-                                    return ("color: #2e7d32; font-weight: bold" if val >= 0
-                                            else "color: #c62828; font-weight: bold")
+                                if isinstance(val, (int, float)) and not np.isnan(val):
+                                    color = _CLR_POS if val >= 0 else _CLR_NEG
+                                    return f"color: {color}; font-weight: bold"
                                 return ""
 
                             _fmt = {
-                                "Avg Buy ($)":   "{:.2f}",
-                                "Last ($)":      "{:.2f}",
-                                "Return (%)":    "{:.2f}",
-                                "Net Value ($)": "{:,.2f}",
-                                "Weight (%)":    "{:.2f}",
+                                f"Preço Médio ({cur_sym})": "{:,.2f}",
+                                f"Último ({cur_sym})":      "{:,.2f}",
+                                "Retorno (%)":              "{:+.2f}%",
+                                f"Custo Base ({cur_sym})":  "{:,.2f}",
                             }
                             st.dataframe(
                                 pd.DataFrame(alloc_rows)
                                   .style
-                                  .map(_color_return, subset=["Return (%)"])
+                                  .map(_color_return, subset=["Retorno (%)"])
                                   .format(_fmt, na_rep="N/A"),
-                                width='stretch',
+                                column_config={
+                                    "Peso (%)": st.column_config.ProgressColumn(
+                                        "Peso (%)",
+                                        min_value=0.0,
+                                        max_value=100.0,
+                                        format="%.1f%%",
+                                    ),
+                                },
+                                width="stretch",
                                 hide_index=True,
                             )
-                            st.caption(f"Portfolio total: **${total_portfolio:,.2f}**")
+                            st.caption(f"Custo base total em aberto: **{cur_sym}{total_portfolio:,.2f}**")
 
                         with right:
-                            fig_pie, ax_pie = plt.subplots(figsize=(3.5, 3.5))
-                            ax_pie.pie(
-                                list(totals_by_ticker.values()),
+                            fig_pie = go.Figure(go.Pie(
                                 labels=list(totals_by_ticker.keys()),
-                                autopct="%1.1f%%",
-                                startangle=90,
-                                textprops={"fontsize": 9},
+                                values=list(totals_by_ticker.values()),
+                                hole=0.45,
+                                textinfo="label+percent",
+                                textposition="inside",
+                                hovertemplate=(
+                                    "<b>%{label}</b><br>"
+                                    f"{cur_sym}%{{value:,.2f}} (%{{percent}})<extra></extra>"
+                                ),
+                            ))
+                            fig_pie.update_layout(
+                                showlegend=False,
+                                height=320,
+                                margin={"l": 10, "r": 10, "t": 10, "b": 10},
+                                paper_bgcolor="rgba(0,0,0,0)",
+                                plot_bgcolor="rgba(0,0,0,0)",
                             )
-                            ax_pie.axis("equal")
-                            plt.tight_layout()
-                            st.pyplot(fig_pie)
-                            plt.close(fig_pie)
+                            st.plotly_chart(fig_pie, width="stretch")
                     else:
-                        st.info("All positions are closed (net value = 0).")
+                        st.info("Todas as posições estão encerradas (saldo aberto = 0).")
+
+                    # ── Summary KPI cards ────────────────────────────────────
+                    total_bought    = summary["total_bought"]
+                    total_sold      = summary["total_sold"]
+                    net_deployed    = total_bought - total_sold
+                    realized_pnl    = summary["realized_pnl"]
+                    cost_basis_sold = summary["cost_basis_sold"]
+                    realized_pct = (realized_pnl / cost_basis_sold * 100
+                                    if cost_basis_sold > 0 else 0.0)
+                    pnl_sign = "+" if realized_pnl >= 0 else ""
+
+                    with st.container(border=True):
+                        m1, m2, m3, m4, m5 = st.columns(5)
+                        m1.metric("Total Comprado",  f"{cur_sym}{total_bought:,.2f}")
+                        m2.metric("Total Vendido",   f"{cur_sym}{total_sold:,.2f}")
+                        m3.metric("Capital Líquido", f"{cur_sym}{net_deployed:,.2f}")
+                        m4.metric(
+                            "P&L Realizado",
+                            f"{pnl_sign}{cur_sym}{realized_pnl:,.2f}",
+                            delta=f"{realized_pct:+.2f}% nas vendas" if cost_basis_sold > 0 else None,
+                        )
+                        m5.metric(
+                            "Retorno Realizado",
+                            f"{realized_pct:+.2f}%",
+                            delta=f"{pnl_sign}{cur_sym}{realized_pnl:,.2f}" if cost_basis_sold > 0 else None,
+                        )
 
                     st.divider()
 
                     # ── Portfolio value evolution ────────────────────────────
-                    st.markdown("#### Portfolio Value Evolution")
+                    st.markdown("#### Evolução do Valor da Carteira")
 
-                    sorted_txns = sorted(purchases, key=lambda p: p["date"])
-                    evo_tickers = sorted({p["ticker"] for p in sorted_txns})
+                    sorted_txns = sorted(purchases, key=_txn_sort_key)
+                    evo_tickers = tuple(sorted({p["ticker"] for p in sorted_txns}))
                     first_date  = pd.Timestamp(sorted_txns[0]["date"])
                     today_ts    = pd.Timestamp(today())
 
                     evo_prices = None
                     try:
-                        with st.spinner("Computing portfolio value history…"):
-                            evo_prices = get_close_prices(
+                        with st.spinner("Calculando histórico de valor…"):
+                            evo_prices = _cached_close_prices(
                                 evo_tickers,
                                 first_date.strftime("%Y-%m-%d"),
                                 (today_ts + timedelta(days=1)).strftime("%Y-%m-%d"),
                             )
                     except PRICE_FETCH_ERRORS as e:
-                        st.warning(f"Could not fetch price history: {e}")
+                        st.warning(f"Não foi possível baixar o histórico de preços: {e}")
 
+                    avail_tickers: list[str] = []
                     if evo_prices is not None and not evo_prices.empty:
-                        if isinstance(evo_prices.columns, pd.MultiIndex):
-                            evo_prices.columns = evo_prices.columns.get_level_values(0)
-                        evo_prices = evo_prices.ffill()
+                        avail_tickers = [
+                            t for t in evo_tickers
+                            if t in evo_prices.columns and not evo_prices[t].dropna().empty
+                        ]
+                        missing_evo = [t for t in evo_tickers if t not in avail_tickers]
+                        if missing_evo:
+                            st.warning(f"Sem histórico de preços para: {', '.join(missing_evo)}")
 
-                        # Build cumulative shares-held & cost-basis time series
-                        shares_held = pd.DataFrame(0.0, index=evo_prices.index, columns=evo_tickers)
-                        cost_basis  = pd.Series(0.0, index=evo_prices.index)
+                    if evo_prices is not None and avail_tickers:
+                        evo_px = evo_prices[avail_tickers].ffill()
+
+                        # Build cumulative shares-held & average-cost basis time series
+                        shares_held = pd.DataFrame(0.0, index=evo_px.index, columns=avail_tickers)
+                        cost_basis  = pd.Series(0.0, index=evo_px.index)
+                        run_shares: dict[str, float] = {}
+                        run_avg:    dict[str, float] = {}
                         for p in sorted_txns:
-                            sign    = 1.0 if p.get("type", "buy") == "buy" else -1.0
+                            t = p["ticker"]
+                            if t not in shares_held.columns:
+                                continue
                             tx_date = pd.Timestamp(p["date"])
                             mask    = shares_held.index >= tx_date
-                            if p["ticker"] in shares_held.columns:
-                                shares_held.loc[mask, p["ticker"]] += sign * p["shares"]
-                            cost_basis.loc[mask] += sign * p["total"]
+                            if p.get("type", "buy") == "buy":
+                                prev_s = run_shares.get(t, 0.0)
+                                prev_c = run_avg.get(t, 0.0) if prev_s > 1e-9 else 0.0
+                                new_s  = prev_s + p["shares"]
+                                run_avg[t]    = (prev_s * prev_c + p["total"]) / new_s if new_s > 0 else 0.0
+                                run_shares[t] = new_s
+                                shares_held.loc[mask, t] += p["shares"]
+                                cost_basis.loc[mask]     += p["total"]
+                            else:
+                                avg = run_avg.get(t, 0.0)
+                                rem = run_shares.get(t, 0.0) - p["shares"]
+                                run_shares[t] = rem if rem > 1e-9 else 0.0
+                                if run_shares[t] == 0.0:
+                                    run_avg[t] = 0.0
+                                shares_held.loc[mask, t] -= p["shares"]
+                                cost_basis.loc[mask]     -= avg * p["shares"]
+
+                        shares_held = shares_held.clip(lower=0.0)
+                        cost_basis  = cost_basis.clip(lower=0.0)
 
                         # Market value = Σ (shares × close price)
-                        market_value = (shares_held * evo_prices[evo_tickers]).sum(axis=1)
+                        market_value = (shares_held * evo_px).sum(axis=1)
 
                         fig_evo = go.Figure()
                         fig_evo.add_trace(go.Scatter(
                             x=market_value.index, y=market_value.round(2),
-                            mode="lines", name="Market Value",
-                            line={"color": "steelblue", "width": 2},
-                            fill="tozeroy", fillcolor="rgba(70,130,180,0.18)",
-                            hovertemplate="%{x|%Y-%m-%d}<br>Value: $%{y:,.2f}<extra></extra>",
+                            mode="lines", name="Valor de Mercado",
+                            line={"color": "#60a5fa", "width": 2},
+                            fill="tozeroy", fillcolor="rgba(96,165,250,0.18)",
+                            hovertemplate=f"%{{x|%d/%m/%Y}}<br>Valor: {cur_sym}%{{y:,.2f}}<extra></extra>",
                         ))
                         fig_evo.add_trace(go.Scatter(
                             x=cost_basis.index, y=cost_basis.round(2),
-                            mode="lines", name="Net Invested (cost basis)",
-                            line={"color": "darkorange", "width": 1.5, "dash": "dash"},
-                            hovertemplate="%{x|%Y-%m-%d}<br>Cost: $%{y:,.2f}<extra></extra>",
+                            mode="lines", name="Custo Base (em aberto)",
+                            line={"color": _CLR_WARN, "width": 1.5, "dash": "dash"},
+                            hovertemplate=f"%{{x|%d/%m/%Y}}<br>Custo: {cur_sym}%{{y:,.2f}}<extra></extra>",
                         ))
 
                         # Buy/Sell markers on the market-value line
                         marker_x, marker_y, marker_colors, marker_labels = [], [], [], []
                         for p in sorted_txns:
+                            if p["ticker"] not in avail_tickers:
+                                continue
                             tx_date = pd.Timestamp(p["date"])
                             pos     = min(market_value.index.searchsorted(tx_date),
                                           len(market_value.index) - 1)
                             marker_x.append(market_value.index[pos])
                             marker_y.append(market_value.iloc[pos])
                             is_buy  = p.get("type", "buy") == "buy"
-                            marker_colors.append("#2e7d32" if is_buy else "#c62828")
+                            marker_colors.append(_CLR_POS if is_buy else _CLR_NEG)
                             marker_labels.append(
-                                f"{'Buy' if is_buy else 'Sell'} {p['shares']:g} {p['ticker']}"
-                                f" @ ${p['price']:.2f}"
+                                f"{'Compra' if is_buy else 'Venda'} {p['shares']:g} {p['ticker']}"
+                                f" @ {cur_sym}{p['price']:.2f}"
                             )
                         fig_evo.add_trace(go.Scatter(
                             x=marker_x, y=marker_y,
-                            mode="markers", name="Transactions",
-                            marker={"size": 10, "color": marker_colors, "line": {"color": "white", "width": 1.5}},
+                            mode="markers", name="Transações",
+                            marker={"size": 9, "color": marker_colors, "line": {"color": "#0e1117", "width": 1.5}},
                             customdata=marker_labels,
-                            hovertemplate="<b>%{customdata}</b><br>%{x|%Y-%m-%d}<extra></extra>",
+                            hovertemplate="<b>%{customdata}</b><br>%{x|%d/%m/%Y}<extra></extra>",
                         ))
 
-                        fig_evo.add_hline(y=0, line={"color": "gray", "dash": "dash", "width": 0.8})
+                        fig_evo.add_hline(y=0, line={"color": _CLR_REF, "dash": "dash", "width": 0.8})
                         fig_evo.update_layout(
-                            xaxis_title="Date",
-                            yaxis_title="Portfolio Value ($)",
-                            yaxis_tickprefix="$",
+                            xaxis_title="Data",
+                            yaxis_title=f"Valor da Carteira ({cur_sym})",
+                            yaxis_tickprefix=cur_sym,
                             yaxis_tickformat=",.0f",
                             hovermode="x unified",
                             height=400,
                             margin={"t": 20},
                             legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
                         )
-                        st.plotly_chart(fig_evo, width='stretch')
+                        st.plotly_chart(fig_evo, width="stretch")
 
                         # ── % variation of portfolio vs. cost basis ──────────
-                        st.markdown("#### Portfolio Return (%) — Market Value vs. Cost Basis")
+                        st.markdown("#### Retorno da Carteira (%) — Mercado vs. Custo Base")
                         pct_return = pd.Series(np.nan, index=market_value.index)
-                        valid = cost_basis > 0
+                        valid = cost_basis > 1e-6
                         pct_return.loc[valid] = (
                             (market_value.loc[valid] - cost_basis.loc[valid])
                             / cost_basis.loc[valid] * 100
@@ -663,172 +897,113 @@ with tab_builder:
 
                         if not pct_return.empty:
                             last_pct = pct_return.iloc[-1]
-                            line_clr = "#2e7d32" if last_pct >= 0 else "#c62828"
-                            fill_clr = ("rgba(46,125,50,0.18)" if last_pct >= 0
-                                        else "rgba(198,40,40,0.18)")
+                            line_clr = _CLR_POS if last_pct >= 0 else _CLR_NEG
+                            fill_clr = ("rgba(74,222,128,0.18)" if last_pct >= 0
+                                        else "rgba(248,113,113,0.18)")
 
                             fig_pct = go.Figure()
                             fig_pct.add_trace(go.Scatter(
                                 x=pct_return.index, y=pct_return.round(2),
-                                mode="lines", name="Return (%)",
+                                mode="lines", name="Retorno (%)",
                                 line={"color": line_clr, "width": 2},
                                 fill="tozeroy", fillcolor=fill_clr,
-                                hovertemplate="%{x|%Y-%m-%d}<br>Return: %{y:+.2f}%<extra></extra>",
+                                hovertemplate="%{x|%d/%m/%Y}<br>Retorno: %{y:+.2f}%<extra></extra>",
                             ))
-                            fig_pct.add_hline(y=0, line={"color": "gray", "dash": "dash", "width": 0.8})
+                            fig_pct.add_hline(y=0, line={"color": _CLR_REF, "dash": "dash", "width": 0.8})
                             fig_pct.update_layout(
-                                xaxis_title="Date",
-                                yaxis_title="Return (%)",
+                                xaxis_title="Data",
+                                yaxis_title="Retorno (%)",
                                 yaxis_ticksuffix="%",
                                 hovermode="x unified",
                                 height=300,
                                 margin={"t": 20},
                             )
-                            st.plotly_chart(fig_pct, width='stretch')
+                            st.plotly_chart(fig_pct, width="stretch")
 
                             pmin = pct_return.min()
                             pmax = pct_return.max()
                             pc1, pc2, pc3 = st.columns(3)
-                            pc1.metric("Current Return", f"{last_pct:+.2f}%")
-                            pc2.metric("Peak Return",    f"{pmax:+.2f}%",
-                                       delta=f"on {pct_return.idxmax().strftime('%Y-%m-%d')}")
-                            pc3.metric("Lowest Return",  f"{pmin:+.2f}%",
-                                       delta=f"on {pct_return.idxmin().strftime('%Y-%m-%d')}")
+                            pc1.metric("Retorno Atual", f"{last_pct:+.2f}%")
+                            pc2.metric("Pico de Retorno", f"{pmax:+.2f}%",
+                                       delta=f"em {pct_return.idxmax().strftime('%d/%m/%Y')}",
+                                       delta_color="off")
+                            pc3.metric("Menor Retorno", f"{pmin:+.2f}%",
+                                       delta=f"em {pct_return.idxmin().strftime('%d/%m/%Y')}",
+                                       delta_color="off")
                     else:
-                        st.info("No price data available to build the evolution chart.")
-
-                    # Summary metrics + realized P&L
-                    total_bought = sum(p["total"] for p in purchases if p.get("type","buy")=="buy")
-                    total_sold   = sum(p["total"] for p in purchases if p.get("type","buy")!="buy")
-                    net_deployed = total_bought - total_sold
-
-                    # Realized P&L via average cost method (chronological)
-                    _avg_cost:    dict[str, float] = {}
-                    _pos_shares:  dict[str, float] = {}
-                    realized_pnl      = 0.0
-                    cost_basis_sold   = 0.0
-                    for p in sorted(purchases, key=lambda x: x["date"]):
-                        t = p["ticker"]
-                        if p.get("type", "buy") == "buy":
-                            prev_s = _pos_shares.get(t, 0.0)
-                            prev_c = _avg_cost.get(t, 0.0)
-                            new_s  = prev_s + p["shares"]
-                            _avg_cost[t]   = (prev_s * prev_c + p["total"]) / new_s
-                            _pos_shares[t] = new_s
-                        else:
-                            avg  = _avg_cost.get(t, 0.0)
-                            realized_pnl    += (p["price"] - avg) * p["shares"]
-                            cost_basis_sold += avg * p["shares"]
-                            _pos_shares[t]   = _pos_shares.get(t, 0.0) - p["shares"]
-
-                    realized_pct = (realized_pnl / cost_basis_sold * 100
-                                    if cost_basis_sold > 0 else 0.0)
-                    pnl_sign = "+" if realized_pnl >= 0 else ""
-
-                    m1, m2, m3, m4, m5 = st.columns(5)
-                    m1.metric("Total Bought",    f"${total_bought:,.2f}")
-                    m2.metric("Total Sold",      f"${total_sold:,.2f}")
-                    m3.metric("Net Deployed",    f"${net_deployed:,.2f}")
-                    m4.metric("Realized P&L",
-                              f"{pnl_sign}${realized_pnl:,.2f}",
-                              delta=f"{realized_pct:+.2f}% on sold positions")
-                    m5.metric("Realized Return", f"{realized_pct:+.2f}%",
-                              delta=f"{pnl_sign}${realized_pnl:,.2f}")
+                        st.info("Sem dados de preço suficientes para montar o gráfico de evolução.")
 
                     st.divider()
 
                     # ── Transaction history ──────────────────────────────────
-                    st.markdown("#### Transaction History")
+                    with st.expander(f"📜 Histórico de Transações ({len(purchases)})", expanded=False):
+                        sorted_idx = sorted(range(len(purchases)),
+                                            key=lambda i: _txn_sort_key(purchases[i]))
+                        running: dict[str, float] = {}
+                        history_rows = []
+                        for i in sorted_idx:
+                            p = purchases[i]
+                            is_buy = p.get("type", "buy") == "buy"
+                            sign = 1.0 if is_buy else -1.0
+                            running[p["ticker"]] = running.get(p["ticker"], 0.0) + sign * p["shares"]
+                            history_rows.append({
+                                "Data":                p["date"],
+                                "Tipo":                "Compra" if is_buy else "Venda",
+                                "Ticker":              p["ticker"],
+                                "Qtd.":                p["shares"],
+                                f"Preço ({cur_sym})":  p["price"],
+                                f"Total ({cur_sym})":  p["total"],
+                                "Saldo (un.)":         round(running[p["ticker"]], 4),
+                            })
 
-                    # Sort by date; build running share balance per ticker
-                    sorted_idx = sorted(range(len(purchases)),
-                                        key=lambda i: purchases[i]["date"])
-                    running: dict[str, float] = {}
-                    history_rows = []
-                    for i in sorted_idx:
-                        p    = purchases[i]
-                        is_buy = p.get("type", "buy") == "buy"
-                        sign = 1.0 if is_buy else -1.0
-                        running[p["ticker"]] = running.get(p["ticker"], 0.0) + sign * p["shares"]
-                        history_rows.append({
-                            "_orig_idx":       i,
-                            "Date":            p["date"],
-                            "Type":            "Buy" if is_buy else "Sell",
-                            "Ticker":          p["ticker"],
-                            "Shares":          p["shares"],
-                            "Price ($)":       p["price"],
-                            "Total ($)":       p["total"],
-                            "Balance (shares)": round(running[p["ticker"]], 4),
-                        })
+                        df_hist = pd.DataFrame(history_rows)
+                        df_hist.index = range(1, len(df_hist) + 1)
 
-                    df_hist = pd.DataFrame(history_rows).drop(columns=["_orig_idx"])
-                    df_hist.index = range(1, len(df_hist) + 1)
+                        def _style_type(val):
+                            color = _CLR_POS if val == "Compra" else _CLR_NEG
+                            return f"color: {color}; font-weight: bold"
 
-                    def _style_type(val):
-                        return ("color: #2e7d32; font-weight: bold" if val == "Buy"
-                                else "color: #c62828; font-weight: bold")
-
-                    st.dataframe(
-                        df_hist.style
-                            .map(_style_type, subset=["Type"])
-                            .format({
-                                "Price ($)":        "{:,.2f}",
-                                "Total ($)":        "{:,.2f}",
-                                "Shares":           "{:,.4g}",
-                                "Balance (shares)": "{:,.4g}",
-                            }),
-                        width='stretch',
-                    )
-
-                    # Remove a specific transaction
-                    remove_opts = [
-                        f"#{sorted_idx[j] + 1} — "
-                        f"{'Buy' if purchases[sorted_idx[j]].get('type','buy') == 'buy' else 'Sell'}"
-                        f"  {purchases[sorted_idx[j]]['ticker']}"
-                        f"  |  {purchases[sorted_idx[j]]['date']}"
-                        f"  |  {purchases[sorted_idx[j]]['shares']:g}"
-                        f" @ ${purchases[sorted_idx[j]]['price']:.2f}"
-                        for j in range(len(sorted_idx))
-                    ]
-                    rc1, rc2 = st.columns([4, 1])
-                    with rc1:
-                        to_remove = st.selectbox(
-                            "Remove transaction", ["—"] + remove_opts, key=f"del_{port_name}",
+                        st.dataframe(
+                            df_hist.style
+                                .map(_style_type, subset=["Tipo"])
+                                .format({
+                                    f"Preço ({cur_sym})": "{:,.2f}",
+                                    f"Total ({cur_sym})": "{:,.2f}",
+                                    "Qtd.":               "{:,.4g}",
+                                    "Saldo (un.)":        "{:,.4g}",
+                                }),
+                            width="stretch",
                         )
-                    with rc2:
-                        st.write("")
-                        st.write("")
-                        if st.button("Remove", key=f"rem_{port_name}", width='stretch') \
-                                and to_remove != "—":
-                            orig_idx = sorted_idx[remove_opts.index(to_remove)]
-                            purchases.pop(orig_idx)
-                            st.rerun()
 
-    st.divider()
-    if st.button("▶ Run Analysis", type="primary", width='stretch'):
-        st.session_state["run_analysis"] = True
-        st.rerun()
+                        # Remove a specific transaction (numbered to match the table 1..N)
+                        remove_labels = {
+                            j: (
+                                f"#{j + 1} — "
+                                f"{'Compra' if purchases[sorted_idx[j]].get('type', 'buy') == 'buy' else 'Venda'}"
+                                f"  {purchases[sorted_idx[j]]['ticker']}"
+                                f"  |  {purchases[sorted_idx[j]]['date']}"
+                                f"  |  {purchases[sorted_idx[j]]['shares']:g}"
+                                f" @ {cur_sym}{purchases[sorted_idx[j]]['price']:.2f}"
+                            )
+                            for j in range(len(sorted_idx))
+                        }
+                        rc1, rc2 = st.columns([4, 1], vertical_alignment="bottom")
+                        with rc1:
+                            to_remove = st.selectbox(
+                                "Remover transação",
+                                options=[None, *range(len(sorted_idx))],
+                                format_func=lambda idx, lbls=remove_labels: "—" if idx is None else lbls.get(idx, "—"),
+                                key=f"del_{port_name}",
+                            )
+                        with rc2:
+                            if st.button("Remover", key=f"rem_{port_name}", width="stretch") \
+                                    and to_remove is not None:
+                                purchases.pop(sorted_idx[to_remove])
+                                st.rerun()
 
 # ===========================================================================
 # TAB 3 — Forward Simulator
 # ===========================================================================
-# Rendered before the Analysis tab on purpose: Analysis calls st.stop() when it
-# has not been run, which would end the script before this tab is drawn.
-@st.cache_data(ttl=3600, show_spinner=False)
-def _cached_close_prices(tickers: tuple[str, ...], start: str, end: str) -> pd.DataFrame:
-    return get_close_prices(list(tickers), start, end)
-
-
-@st.cache_data(show_spinner=False, max_entries=8)
-def _cached_forward_sim(prices, shares, n_sims, n_days, method, block_size,
-                        mu_override, vol_mult, contribution, rebalance):
-    return simulate_forward_prices(
-        prices, shares, n_sims, n_days, method=method, block_size=block_size,
-        mu_override=mu_override, vol_mult=vol_mult,
-        monthly_contribution=contribution, rebalance=rebalance,
-    )
-
-
 _FWD_METHOD_LABELS = {
     "Block bootstrap (histórico conjunto)": "block_bootstrap",
     "GBM correlacionado (normal)":          "gbm",
@@ -840,7 +1015,7 @@ _FWD_METHOD_LABELS = {
 # recomputed the entire Analysis tab, so this tab looked frozen for seconds.
 @st.fragment
 def _forward_simulator():
-    st.header("🔮 Forward Price Simulator")
+    st.header("🔮 Simulador de Preços Futuros")
     st.caption(
         "Projeta o preço de cada ativo em conjunto (preservando correlações) a partir "
         "do último fechamento e reagrega no valor da carteira atual (ações em aberto × preço)."
@@ -848,612 +1023,336 @@ def _forward_simulator():
 
     fwd_ports = {k: v for k, v in st.session_state.portfolios.items() if _net_shares(v)}
     if not fwd_ports:
-        st.info("Adicione posições em aberto em **Portfolio Builder** para simular.")
-    else:
-        st.caption("Ajuste os parâmetros e as premissas e clique em "
-                   "**🔄 Atualizar simulação** para recalcular.")
-        with st.form("fwd_form"):
-            c1, c2, c3, c4 = st.columns(4)
-            fwd_name   = c1.selectbox("Portfolio", list(fwd_ports))
-            fwd_method = _FWD_METHOD_LABELS[c2.selectbox("Modelo", list(_FWD_METHOD_LABELS))]
-            fwd_days   = c3.number_input("Horizonte (pregões)", min_value=21, max_value=1260,
-                                         value=252, step=21, key="fwd_days")
-            fwd_sims   = c4.number_input("Simulações", min_value=100, max_value=5000,
-                                         value=1000, step=100, key="fwd_sims")
+        st.info("Adicione posições em aberto em **🗂️ Montar Carteiras** para simular.")
+        return
 
-            c5, c6, c7, c8, c9 = st.columns(5)
-            fwd_calib_start = c5.date_input("Calibrar desde",
-                                            value=today() - timedelta(days=3 * 365), key="fwd_calib")
-            fwd_vol_mult = c6.slider("Multiplicador de volatilidade", 0.0, 3.0, 1.0, 0.1,
-                                     help="1.0 = vol histórica; 1.5 = cenário de estresse.")
-            fwd_contrib = c7.number_input("Aporte mensal", min_value=0.0, value=0.0, step=100.0,
-                                          help="Somado a cada 21 pregões, dividido pelos pesos-alvo.")
-            fwd_rebal = c8.selectbox("Rebalanceamento", ["none", "monthly"],
-                                     format_func=lambda s: "Nenhum" if s == "none" else "Mensal")
-            fwd_block = c9.number_input("Bloco do bootstrap (pregões)", min_value=1, max_value=63,
-                                        value=10, step=1,
-                                        help="Só usado no block bootstrap. Blocos maiores preservam "
-                                             "mais clustering de volatilidade.")
+    # Keep portfolio & calibration start outside st.form so changing either
+    # immediately refreshes the editable per-asset assumptions table.
+    sel_c1, sel_c2 = st.columns([2, 1])
+    fwd_name = sel_c1.selectbox("Carteira", list(fwd_ports), key="fwd_port")
+    fwd_calib_start = sel_c2.date_input(
+        "Calibrar desde",
+        value=today() - timedelta(days=3 * 365),
+        max_value=today() - timedelta(days=45),
+        key="fwd_calib",
+    )
 
-            fwd_shares = _net_shares(fwd_ports[fwd_name])
-            fwd_tickers = tuple(sorted(fwd_shares))
-            currency = "R$" if all(t.upper().endswith(".SA") for t in fwd_tickers) else "$"
+    fwd_shares = _net_shares(fwd_ports[fwd_name])
+    fwd_tickers = tuple(sorted(fwd_shares))
+    currency = _detect_currency(fwd_tickers)
 
-            with st.spinner("Baixando preços…"):
-                try:
-                    fwd_prices = _cached_close_prices(
-                        fwd_tickers, fwd_calib_start.strftime("%Y-%m-%d"),
-                        (today() + timedelta(days=1)).strftime("%Y-%m-%d"),
-                    )
-                except PRICE_FETCH_ERRORS as e:
-                    st.error(f"Falha ao baixar preços: {e}")
-                    fwd_prices = None
+    with st.spinner("Baixando preços…"):
+        try:
+            fwd_prices = _cached_close_prices(
+                fwd_tickers,
+                fwd_calib_start.strftime("%Y-%m-%d"),
+                (today() + timedelta(days=1)).strftime("%Y-%m-%d"),
+            )
+        except PRICE_FETCH_ERRORS as e:
+            st.error(f"Falha ao baixar preços: {e}")
+            return
 
-            if fwd_prices is not None:
-                if isinstance(fwd_prices.columns, pd.MultiIndex):
-                    fwd_prices.columns = fwd_prices.columns.get_level_values(0)
-                missing = [t for t in fwd_tickers if t not in fwd_prices.columns
-                           or fwd_prices[t].dropna().empty]
-                if missing:
-                    st.warning(f"Sem histórico de preço, ignorados: {', '.join(missing)}")
-                fwd_shares = {t: s for t, s in fwd_shares.items() if t not in missing}
-                calib = fwd_prices[[t for t in fwd_tickers if t not in missing]].dropna()
+    missing = [
+        t for t in fwd_tickers
+        if t not in fwd_prices.columns or fwd_prices[t].dropna().empty
+    ]
+    if missing:
+        st.warning(f"Sem histórico de preço, ignorados: {', '.join(missing)}")
+    fwd_shares = {t: s for t, s in fwd_shares.items() if t not in missing}
+    avail = [t for t in fwd_tickers if t not in missing]
+    calib = fwd_prices[avail].dropna() if avail else pd.DataFrame()
 
-            ready = fwd_prices is not None and bool(fwd_shares) and len(calib) > 30
-            mu_override = {}
-            if ready:
-                # --- Per-asset assumptions (editable) ---
-                log_r = np.log(calib / calib.shift(1)).dropna()
-                last_px = calib.iloc[-1]
-                pos_val = pd.Series(fwd_shares) * last_px
-                assump = pd.DataFrame({
-                    "Ações": pd.Series(fwd_shares),
-                    "Último preço": last_px,
-                    "Peso (%)": pos_val / pos_val.sum() * 100,
-                    "Vol. anual hist. (%)": log_r.std() * np.sqrt(252) * 100,
-                    "CAGR hist. (%)": np.expm1(log_r.mean() * 252) * 100,
-                }).loc[list(fwd_shares)]
-                assump["CAGR esperado (%)"] = assump["CAGR hist. (%)"]
+    if not fwd_shares or len(calib) <= 30:
+        st.warning("Histórico em comum insuficiente para calibrar (mínimo de 30 pregões).")
+        return
 
-                st.markdown("**Premissas por ativo** — edite *CAGR esperado* para montar um cenário.")
-                edited = st.data_editor(
-                    assump.round(2),
-                    disabled=[c for c in assump.columns if c != "CAGR esperado (%)"],
-                    width='stretch', key=f"fwd_assump_{fwd_name}",
-                )
-                st.caption(
-                    f"Calibração: {calib.index[0]:%d/%m/%Y} → {calib.index[-1]:%d/%m/%Y} "
-                    f"({len(calib)} pregões em comum)."
-                )
-                mu_override = {t: float(edited.loc[t, "CAGR esperado (%)"]) / 100 for t in edited.index}
+    # --- Per-asset assumptions (defaults from calibration window) ---
+    log_r = np.log(calib / calib.shift(1)).dropna()
+    last_px = calib.iloc[-1]
+    pos_val = pd.Series(fwd_shares) * last_px
+    assump = pd.DataFrame({
+        "Ações": pd.Series(fwd_shares),
+        "Último preço": last_px,
+        "Peso (%)": pos_val / pos_val.sum() * 100,
+        "Vol. anual hist. (%)": log_r.std() * np.sqrt(252) * 100,
+        "CAGR hist. (%)": np.expm1(log_r.mean() * 252) * 100,
+    }).loc[list(fwd_shares)]
+    assump["CAGR esperado (%)"] = assump["CAGR hist. (%)"]
 
-            st.form_submit_button("🔄 Atualizar simulação", type="primary")
+    st.caption(
+        "Ajuste os parâmetros e as premissas e clique em "
+        "**🔄 Atualizar simulação** para recalcular."
+    )
+    with st.form("fwd_form"):
+        c1, c2, c3 = st.columns(3)
+        fwd_method = _FWD_METHOD_LABELS[c1.selectbox("Modelo", list(_FWD_METHOD_LABELS))]
+        fwd_days   = c2.number_input("Horizonte (pregões)", min_value=21, max_value=1260,
+                                     value=252, step=21, key="fwd_days")
+        fwd_sims   = c3.number_input("Simulações", min_value=100, max_value=5000,
+                                     value=1000, step=100, key="fwd_sims")
 
-        if fwd_prices is not None and not ready:
-            st.warning("Histórico em comum insuficiente para calibrar (mínimo de 30 pregões).")
+        c4, c5, c6, c7 = st.columns(4)
+        fwd_vol_mult = c4.slider("Multiplicador de volatilidade", 0.0, 3.0, 1.0, 0.1,
+                                 help="1.0 = vol histórica; 1.5 = cenário de estresse.")
+        fwd_contrib = c5.number_input("Aporte mensal", min_value=0.0, value=0.0, step=100.0,
+                                      help="Somado a cada 21 pregões, dividido pelos pesos-alvo.")
+        fwd_rebal = c6.selectbox("Rebalanceamento", ["none", "monthly"],
+                                 format_func=lambda s: "Nenhum" if s == "none" else "Mensal")
+        fwd_block = c7.number_input("Bloco do bootstrap (pregões)", min_value=1, max_value=63,
+                                    value=10, step=1,
+                                    help="Só usado no block bootstrap. Blocos maiores preservam "
+                                         "mais clustering de volatilidade.")
 
-        if ready:
-            with st.spinner("Simulando…"):
-                try:
-                    sim = _cached_forward_sim(
-                        calib, fwd_shares, int(fwd_sims), int(fwd_days), fwd_method,
-                        int(fwd_block), mu_override, float(fwd_vol_mult),
-                        float(fwd_contrib), fwd_rebal,
-                    )
-                except ValueError as e:
-                    st.error(str(e))
-                    sim = None
+        st.markdown("**Premissas por ativo** — edite *CAGR esperado* para montar um cenário.")
+        edited = st.data_editor(
+            assump.round(2),
+            disabled=[c for c in assump.columns if c != "CAGR esperado (%)"],
+            width='stretch',
+            key=f"fwd_assump_{fwd_name}_{fwd_calib_start:%Y%m%d}",
+        )
+        st.caption(
+            f"Calibração: {calib.index[0]:%d/%m/%Y} → {calib.index[-1]:%d/%m/%Y} "
+            f"({len(calib)} pregões em comum)."
+        )
+        mu_override = {t: float(edited.loc[t, "CAGR esperado (%)"]) / 100 for t in edited.index}
 
-            if sim is not None:
-                vp, invested = sim["value_paths"], sim["invested"]
-                summ = forward_summary(vp, invested)
-                v0 = vp[0, 0]
-                pct = summ["percentiles"]
+        st.form_submit_button("🔄 Atualizar simulação", type="primary")
 
-                # --- Headline metrics ---
-                m1, m2, m3, m4, m5 = st.columns(5)
-                m1.metric("Valor atual", f"{currency} {v0:,.0f}")
-                m2.metric("Mediana no horizonte", f"{currency} {pct['P50']:,.0f}",
-                          f"{(pct['P50'] / invested[-1] - 1) * 100:+.1f}% vs investido")
-                m3.metric("Prob. de perda", f"{summ['prob_loss'] * 100:.1f}%")
-                m4.metric("CVaR 95% (horizonte)", f"{currency} {summ['cvar']:,.0f}",
-                          help=f"VaR 95%: {currency} {summ['var']:,.0f}. Perda média nos 5% piores cenários.")
-                m5.metric("Max drawdown mediano", f"{summ['median_max_drawdown'] * 100:.1f}%",
-                          help=f"Pior 5% dos caminhos: {summ['p95_max_drawdown'] * 100:.1f}%")
-                if sim["nu"] is not None:
-                    st.caption(f"Graus de liberdade da t estimados pela curtose: ν = {sim['nu']:.1f}")
-                if fwd_contrib and fwd_rebal == "none":
-                    st.caption("Drawdown inclui o efeito dos aportes, que amortecem quedas.")
+    with st.spinner("Simulando…"):
+        try:
+            sim = _cached_forward_sim(
+                calib, fwd_shares, int(fwd_sims), int(fwd_days), fwd_method,
+                int(fwd_block), mu_override, float(fwd_vol_mult),
+                float(fwd_contrib), fwd_rebal,
+            )
+        except ValueError as e:
+            st.error(str(e))
+            return
 
-                # --- Fan chart of portfolio value ---
-                x_dates = pd.bdate_range(calib.index[-1], periods=int(fwd_days) + 1)
-                fig_fwd = go.Figure()
-                p5, p50, p95 = _fan_chart(fig_fwd, x_dates, vp, fill_rgb="46,139,87",
-                                          path_color="seagreen", median_color="darkgreen",
-                                          max_lines=200)
-                fig_fwd.add_trace(go.Scatter(
-                    x=x_dates, y=invested, mode="lines", name="Capital investido",
-                    line={"color": "black", "dash": "dash", "width": 1},
-                ))
-                for val in (p5[-1], p50[-1], p95[-1]):
-                    fig_fwd.add_annotation(x=x_dates[-1], y=val, text=f"{currency} {val:,.0f}",
-                                           showarrow=False, xanchor="left",
-                                           font={"color": "darkgreen", "size": 10})
-                fig_fwd.update_layout(height=520, yaxis_title=f"Valor da carteira ({currency})",
-                                      xaxis_title="Data (pregões projetados)")
-                st.plotly_chart(fig_fwd, width='stretch')
+    vp, invested = sim["value_paths"], sim["invested"]
+    summ = forward_summary(vp, invested)
+    v0 = vp[0, 0]
+    pct = summ["percentiles"]
 
-                # --- Final value distribution ---
-                final = vp[:, -1]
-                fig_hist = go.Figure(go.Histogram(x=final, nbinsx=60,
-                                                  marker_color="seagreen", opacity=0.75,
-                                                  name="Valor final"))
-                for val, lbl, color in [
-                    (invested[-1], "Investido", "black"),
-                    (invested[-1] - summ["var"], "VaR 95%", "orange"),
-                    (invested[-1] - summ["cvar"], "CVaR 95%", "red"),
-                    (pct["P50"], "Mediana", "darkgreen"),
-                ]:
-                    # Labels go in the legend, not on the lines: VaR/CVaR (and
-                    # Investido/Mediana) are often close enough for text to overlap.
-                    fig_hist.add_vline(x=val, line={"color": color, "dash": "dash"})
-                    fig_hist.add_trace(go.Scatter(
-                        x=[None], y=[None], mode="lines",
-                        line={"color": color, "dash": "dash"},
-                        name=f"{lbl}: {currency} {val:,.0f}",
-                    ))
-                fig_hist.data[0].showlegend = False
-                fig_hist.update_layout(
-                    height=380, xaxis_title=f"Valor final ({currency})",
-                    yaxis_title="Nº de cenários",
-                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02,
-                            "xanchor": "left", "x": 0},
-                )
-                st.plotly_chart(fig_hist, width='stretch')
+    # --- Headline metrics ---
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Valor atual", f"{currency} {v0:,.0f}")
+    m2.metric("Mediana no horizonte", f"{currency} {pct['P50']:,.0f}",
+              f"{(pct['P50'] / invested[-1] - 1) * 100:+.1f}% vs investido")
+    m3.metric("Prob. de perda", f"{summ['prob_loss'] * 100:.1f}%")
+    m4.metric("CVaR 95% (horizonte)", f"{currency} {summ['cvar']:,.0f}",
+              help=f"VaR 95%: {currency} {summ['var']:,.0f}. Perda média nos 5% piores cenários.")
+    m5.metric("Max drawdown mediano", f"{summ['median_max_drawdown'] * 100:.1f}%",
+              help=f"Pior 5% dos caminhos: {summ['p95_max_drawdown'] * 100:.1f}%")
+    if sim["nu"] is not None:
+        st.caption(f"Graus de liberdade da t estimados pela curtose: ν = {sim['nu']:.1f}")
+    if fwd_contrib and fwd_rebal == "none":
+        st.caption("Drawdown inclui o efeito dos aportes, que amortecem quedas.")
 
-                # --- Per-asset forward prices ---
-                st.markdown("**Preço projetado por ativo no horizonte**")
-                a_pct = sim["asset_pct"][:, -1, :]  # (5 percentiles, n_assets)
-                final_contrib = (np.median(sim["asset_final"], axis=0)
-                                 * np.array([fwd_shares[t] for t in sim["tickers"]]))
-                per_asset = pd.DataFrame({
-                    "Preço atual": sim["s0"],
-                    "P5": a_pct[0], "P25": a_pct[1], "P50": a_pct[2],
-                    "P75": a_pct[3], "P95": a_pct[4],
-                    "Retorno P50 (%)": (a_pct[2] / sim["s0"] - 1) * 100,
-                    "Prob. abaixo do atual (%)": (sim["asset_final"] < sim["s0"]).mean(0) * 100,
-                }, index=sim["tickers"])
-                if not fwd_contrib and fwd_rebal == "none":
-                    per_asset["Valor P50 da posição"] = final_contrib
-                st.dataframe(per_asset.round(2), width='stretch')
+    # --- Fan chart of portfolio value ---
+    x_dates = pd.bdate_range(calib.index[-1], periods=int(fwd_days) + 1)
+    fig_fwd = go.Figure()
+    p5, p50, p95 = _fan_chart(fig_fwd, x_dates, vp, fill_rgb="74,222,128",
+                              path_color="#4ade80", median_color="#4ade80",
+                              max_lines=200)
+    fig_fwd.add_trace(go.Scatter(
+        x=x_dates, y=invested, mode="lines", name="Capital investido",
+        line={"color": "#e2e8f0", "dash": "dash", "width": 1.2},
+    ))
+    for val in (p5[-1], p50[-1], p95[-1]):
+        fig_fwd.add_annotation(x=x_dates[-1], y=val, text=f"{currency} {val:,.0f}",
+                               showarrow=False, xanchor="left",
+                               font={"color": "#86efac", "size": 10})
+    fig_fwd.update_layout(height=520, yaxis_title=f"Valor da carteira ({currency})",
+                          xaxis_title="Data (pregões projetados)")
+    st.plotly_chart(fig_fwd, width='stretch')
 
-                sel_asset = st.selectbox("Ver bandas de preço do ativo", sim["tickers"])
-                j = sim["tickers"].index(sel_asset)
-                band = sim["asset_pct"][:, :, j]
-                fig_a = go.Figure()
-                for hi, lo, alpha, label in [(4, 0, 0.15, "5–95th pct"), (3, 1, 0.30, "25–75th pct")]:
-                    fig_a.add_trace(go.Scatter(x=x_dates, y=band[hi], line={"width": 0},
-                                               showlegend=False))
-                    fig_a.add_trace(go.Scatter(x=x_dates, y=band[lo], fill="tonexty",
-                                               fillcolor=f"rgba(46,139,87,{alpha})",
-                                               line={"width": 0}, name=label))
-                fig_a.add_trace(go.Scatter(x=x_dates, y=band[2], name="Mediana",
-                                           line={"color": "darkgreen", "width": 2}))
-                hist_tail = calib[sel_asset].iloc[-252:]
-                fig_a.add_trace(go.Scatter(x=hist_tail.index, y=hist_tail.values,
-                                           name="Histórico", line={"color": "gray", "width": 1.5}))
-                fig_a.update_layout(height=400, yaxis_title=f"Preço {sel_asset}")
-                st.plotly_chart(fig_a, width='stretch')
+    # --- Final value distribution ---
+    final = vp[:, -1]
+    fig_hist = go.Figure(go.Histogram(x=final, nbinsx=60,
+                                      marker_color="#34d399", opacity=0.75,
+                                      name="Valor final"))
+    for val, lbl, color in [
+        (invested[-1], "Investido", "#e2e8f0"),
+        (invested[-1] - summ["var"], "VaR 95%", _CLR_WARN),
+        (invested[-1] - summ["cvar"], "CVaR 95%", _CLR_NEG),
+        (pct["P50"], "Mediana", _CLR_POS),
+    ]:
+        # Labels go in the legend, not on the lines: VaR/CVaR (and
+        # Investido/Mediana) are often close enough for text to overlap.
+        fig_hist.add_vline(x=val, line={"color": color, "dash": "dash"})
+        fig_hist.add_trace(go.Scatter(
+            x=[None], y=[None], mode="lines",
+            line={"color": color, "dash": "dash"},
+            name=f"{lbl}: {currency} {val:,.0f}",
+        ))
+    fig_hist.data[0].showlegend = False
+    fig_hist.update_layout(
+        height=380, xaxis_title=f"Valor final ({currency})",
+        yaxis_title="Nº de cenários",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02,
+                "xanchor": "left", "x": 0},
+    )
+    st.plotly_chart(fig_hist, width='stretch')
+
+    # --- Per-asset forward prices ---
+    st.markdown("**Preço projetado por ativo no horizonte**")
+    a_pct = sim["asset_pct"][:, -1, :]  # (5 percentiles, n_assets)
+    final_contrib = (np.median(sim["asset_final"], axis=0)
+                     * np.array([fwd_shares[t] for t in sim["tickers"]]))
+    per_asset = pd.DataFrame({
+        "Preço atual": sim["s0"],
+        "P5": a_pct[0], "P25": a_pct[1], "P50": a_pct[2],
+        "P75": a_pct[3], "P95": a_pct[4],
+        "Retorno P50 (%)": (a_pct[2] / sim["s0"] - 1) * 100,
+        "Prob. abaixo do atual (%)": (sim["asset_final"] < sim["s0"]).mean(0) * 100,
+    }, index=sim["tickers"])
+    if not fwd_contrib and fwd_rebal == "none":
+        per_asset["Valor P50 da posição"] = final_contrib
+    st.dataframe(per_asset.round(2), width='stretch')
+
+    sel_asset = st.selectbox("Ver bandas de preço do ativo", sim["tickers"])
+    j = sim["tickers"].index(sel_asset)
+    band = sim["asset_pct"][:, :, j]
+    fig_a = go.Figure()
+    for hi, lo, alpha, label in [(4, 0, 0.15, "5–95th pct"), (3, 1, 0.30, "25–75th pct")]:
+        fig_a.add_trace(go.Scatter(x=x_dates, y=band[hi], line={"width": 0},
+                                   showlegend=False))
+        fig_a.add_trace(go.Scatter(x=x_dates, y=band[lo], fill="tonexty",
+                                   fillcolor=f"rgba(74,222,128,{alpha})",
+                                   line={"width": 0}, name=label))
+    fig_a.add_trace(go.Scatter(x=x_dates, y=band[2], name="Mediana",
+                               line={"color": _CLR_POS, "width": 2}))
+    hist_tail = calib[sel_asset].iloc[-252:]
+    fig_a.add_trace(go.Scatter(x=hist_tail.index, y=hist_tail.values,
+                               name="Histórico", line={"color": _CLR_MUTED, "width": 1.5}))
+    fig_a.update_layout(height=400, yaxis_title=f"Preço {sel_asset}")
+    st.plotly_chart(fig_a, width='stretch')
 
 
 with tab_forward:
     _forward_simulator()
 
 # ===========================================================================
-# TAB 2 — Analysis
+# TAB 2 — Análise
 # ===========================================================================
-with tab_analysis:
-    if not st.session_state.get("run_analysis"):
-        st.info("Configure your portfolios in **Portfolio Builder**, then click **▶ Run Analysis**.")
-        st.stop()
+_MC_MODELS = {
+    "Bootstrap Histórico": ("bootstrap", "96,165,250", "#93c5fd", "#60a5fa", "#93c5fd"),
+    "Student-t":           ("student_t", "251,191,36", "#fcd34d", _CLR_WARN, "#fde68a"),
+    "Cauchy":              ("cauchy",    "192,132,252", "#d8b4fe", "#c084fc", "#e9d5ff"),
+}
 
-    portfolios = {k: v for k, v in st.session_state.portfolios.items() if v}
-    if not portfolios:
-        st.error("Add at least one portfolio with tickers before running.")
-        st.stop()
 
-    start_str = start_date.strftime("%Y-%m-%d")
-    end_str   = end_date.strftime("%Y-%m-%d")
-
-    with st.spinner("Downloading prices…"):
-        all_tickers = list(
-            {p["ticker"] for purchases in portfolios.values() for p in purchases} | {benchmark}
-        )
-        try:
-            prices = get_close_prices(all_tickers, start_str, end_str)
-        except PRICE_FETCH_ERRORS as e:
-            st.error(f"Failed to download prices: {e}")
-            st.stop()
-
-    benchmark_returns = prices[benchmark].pct_change(fill_method=None).dropna()
-
-    metrics       = {}
-    cum_ret_all   = {}
-    daily_ret_all = {}
-
-    for name, purchases in portfolios.items():
-        weights = _portfolio_weights(purchases)
-        if not weights:
-            continue
-        ret = build_portfolio_returns(prices, weights)
-        cum = cumulative_returns(ret)
-        cum_ret_all[name]   = cum
-        daily_ret_all[name] = ret
-
-        beta  = portfolio_beta(ret, benchmark_returns)
-        alpha = portfolio_alpha(ret, benchmark_returns, beta, rfr)
-        rec   = drawdown_recovery_days(ret)
-
-        bm_cagr = annualised_return(benchmark_returns)
-
-        # Volatility drag: arithmetic ann. return − geometric ann. return (CAGR).
-        # Exact form, not the σ²/2 approximation — works for fat-tailed series too.
-        arith_ann_return = ret.mean() * 252
-        geom_ann_return  = annualised_return(ret)
-        vol_drag         = arith_ann_return - geom_ann_return
-
-        metrics[name] = {
-            "Ann. Return (%)":                round(annualised_return(ret) * 100, 2),
-            "CAGR (%)":                       round(annualised_return(ret) * 100, 2),
-            f"CAGR {benchmark} (%)":          round(bm_cagr * 100, 2),
-            "Ann. Volatility (%)":            round(annualised_volatility(ret) * 100, 2),
-            "Volatility Drag (%)":            round(vol_drag * 100, 2),
-            "Sharpe Ratio":                   round(sharpe_ratio(ret, rfr), 4),
-            "Sortino Ratio":                  round(sortino_ratio(ret, rfr), 4),
-            "Calmar Ratio":                   round(calmar_ratio(ret), 4),
-            "Max Drawdown (%)":               round(max_drawdown(ret) * 100, 2),
-            "Max DD Recovery (days)":         rec if rec is not None else "Not recovered",
-            "VaR 95% (%)":                    round(var(ret, 0.95) * 100, 2),
-            "CVaR 95% (%)":                   round(cvar(ret, 0.95) * 100, 2),
-            f"Beta (vs. {benchmark})":        round(beta, 4),
-            f"Correlation (vs. {benchmark})": round(portfolio_correlation(ret, benchmark_returns), 4),
-            f"Alpha (%) (vs. {benchmark})":   round(alpha * 100, 2),
-            "Cumulative Return (%)":          round(cum.iloc[-1] * 100, 2),
-        }
-
-    metrics_df = pd.DataFrame(metrics).T
-    cols = list(metrics_df.columns)
-    cols.insert(1, cols.pop(cols.index("Cumulative Return (%)")))
-    corr_col = f"Correlation (vs. {benchmark})"
-    if corr_col in cols:
-        cols.append(cols.pop(cols.index(corr_col)))
-    metrics_df = metrics_df[cols]
+def _plot_monte_carlo_model(
+    daily_ret_all: dict[str, pd.Series],
+    label: str,
+    mc_sims: int,
+    mc_days: int,
+):
+    """Render a Monte Carlo fan chart for all portfolios under one return model."""
+    model_key, fill_rgb, path_clr, med_clr, ann_clr = _MC_MODELS[label]
     n = len(daily_ret_all)
-
-    # -----------------------------------------------------------------------
-    # Metrics table
-    # -----------------------------------------------------------------------
-    st.subheader("📊 Metrics")
-    st.dataframe(metrics_df, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Cumulative returns
-    # -----------------------------------------------------------------------
-    st.subheader("📈 Cumulative Returns")
-    benchmark_cum = cumulative_returns(benchmark_returns)
-    fig_cum = go.Figure()
-    for name, cr in cum_ret_all.items():
-        fig_cum.add_trace(go.Scatter(x=cr.index, y=(cr * 100).round(2), mode="lines", name=name))
-    fig_cum.add_trace(go.Scatter(
-        x=benchmark_cum.index, y=(benchmark_cum * 100).round(2),
-        mode="lines", name=benchmark,
-        line={"color": "gray", "dash": "dash"},
-    ))
-    fig_cum.add_hline(y=0, line={"color": "red", "dash": "dash", "width": 1})
-    fig_cum.update_layout(
-        title=f"Cumulative Returns ({start_str} → {end_str})",
-        xaxis_title="Date",
-        yaxis_title="Cumulative Return (%)",
-        hovermode="x unified",
-    )
-    st.plotly_chart(fig_cum, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Rolling annualised volatility
-    # -----------------------------------------------------------------------
-    fig_vol = go.Figure()
-    for name, daily_ret in daily_ret_all.items():
-        roll_vol = daily_ret.rolling(roll_window).std() * np.sqrt(252) * 100
-        fig_vol.add_trace(go.Scatter(x=roll_vol.index, y=roll_vol.round(2), mode="lines", name=name))
-    bm_roll_vol = benchmark_returns.rolling(roll_window).std() * np.sqrt(252) * 100
-    fig_vol.add_trace(go.Scatter(
-        x=bm_roll_vol.index, y=bm_roll_vol.round(2),
-        mode="lines", name=benchmark,
-        line={"color": "gray", "dash": "dash"},
-    ))
-    fig_vol.update_layout(
-        title=f"Rolling Annualised Volatility ({roll_window}-day window)",
-        xaxis_title="Date",
-        yaxis_title="Annualised Volatility (%)",
-        hovermode="x unified",
-    )
-    st.plotly_chart(fig_vol, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Underwater chart
-    # -----------------------------------------------------------------------
-    st.subheader("🌊 Underwater Chart (Drawdown from Peak)")
-    fig_uw = make_subplots(rows=n, cols=1, shared_xaxes=False,
-                           subplot_titles=[f"{nm} — Underwater Chart" for nm in daily_ret_all])
-    for i, (name, daily_ret) in enumerate(daily_ret_all.items(), start=1):
-        cum      = (1 + daily_ret).cumprod()
-        peak     = cum.cummax()
-        drawdown = (cum - peak) / peak * 100
-
-        max_dd      = drawdown.min()
-        max_dd_date = drawdown.idxmin()
-
-        fig_uw.add_trace(go.Scatter(
-            x=drawdown.index, y=drawdown.round(2),
-            fill="tozeroy", fillcolor="rgba(220,20,60,0.35)",
-            line={"color": "darkred", "width": 0.8},
-            name=name, showlegend=False,
-        ), row=i, col=1)
-        fig_uw.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
-        fig_uw.add_annotation(
-            x=max_dd_date, y=max_dd,
-            text=f"Max DD: {max_dd:.1f}%",
-            showarrow=True, arrowhead=2, arrowcolor="darkred",
-            font={"color": "darkred", "size": 9},
-            row=i, col=1,
-        )
-        fig_uw.update_yaxes(title_text="Drawdown (%)", ticksuffix="%", row=i, col=1)
-        fig_uw.update_xaxes(title_text="Date", row=i, col=1)
-
-    fig_uw.update_layout(height=400 * n)
-    st.plotly_chart(fig_uw, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Monthly returns heatmap
-    # -----------------------------------------------------------------------
-    st.subheader("🗓️ Monthly Returns Heatmap")
-    heatmap_items = list(daily_ret_all.items()) + [(benchmark, benchmark_returns)]
-    for name, daily_ret in heatmap_items:
-        draw_heatmap_plotly(name, daily_ret)
-
-    # -----------------------------------------------------------------------
-    # Consistency table
-    # -----------------------------------------------------------------------
-    st.subheader("📅 Consistency")
-    bm_monthly_pct = ((1 + benchmark_returns).resample("ME").prod() - 1) * 100
-    consistency_rows = {}
-    for name, daily_ret in daily_ret_all.items():
-        monthly = (1 + daily_ret).resample("ME").prod() - 1
-        monthly_pct = monthly * 100
-        aligned = monthly_pct.align(bm_monthly_pct, join="inner")
-        port_aligned, bm_aligned = aligned
-        consistency_rows[name] = {
-            "Positive Months":            int((monthly_pct > 0).sum()),
-            "Negative Months":            int((monthly_pct < 0).sum()),
-            "Best Month (%)":             round(monthly_pct.max(), 2),
-            "Worst Month (%)":            round(monthly_pct.min(), 2),
-            f"Months above {benchmark}":   int((port_aligned > bm_aligned).sum()),
-            f"Months below {benchmark}":   int((port_aligned < bm_aligned).sum()),
-        }
-    st.dataframe(pd.DataFrame(consistency_rows).T, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Top-performing stock per month
-    # -----------------------------------------------------------------------
-    st.subheader("🏆 Top-Performing Stock per Month")
-
-    # All portfolio tickers (excluding benchmark)
-    port_tickers = list({p["ticker"] for purchases in portfolios.values() for p in purchases})
-    ticker_prices = prices[port_tickers]
-    monthly_ticker = ticker_prices.resample("ME").last().pct_change(fill_method=None).dropna() * 100
-
-    top_rows = []
-    for dt, row in monthly_ticker.iterrows():
-        valid = row.dropna()
-        if valid.empty:
-            continue
-        best_ticker = valid.idxmax()
-        top_rows.append({
-            "Month": dt.strftime("%b %Y"),
-            "Top Stock": best_ticker,
-            "Return (%)": round(valid[best_ticker], 2),
-            "Worst Stock": valid.idxmin(),
-            "Worst Return (%)": round(valid.min(), 2),
-        })
-
-    if top_rows:
-        top_df = pd.DataFrame(top_rows).set_index("Month")
-
-        def color_return(val):
-            color = "green" if val > 0 else "red"
-            return f"color: {color}"
-
-        st.dataframe(
-            top_df.style
-                .map(color_return, subset=["Return (%)", "Worst Return (%)"])
-                .format({"Return (%)": "{:+.2f}%", "Worst Return (%)": "{:+.2f}%"}),
-            width='stretch',
-        )
-
-    # -----------------------------------------------------------------------
-    # Stock correlation heatmap
-    # -----------------------------------------------------------------------
-    st.subheader("🔗 Stock Correlation")
-    for port_name, purchases in portfolios.items():
-        tickers = list({p["ticker"] for p in purchases})
-        if len(tickers) < 2:
-            st.caption(f"{port_name}: need at least 2 tickers for correlation.")
-            continue
-
-        corr = prices[tickers].pct_change(fill_method=None).dropna().corr()
-        z    = corr.values
-        text = np.vectorize(lambda v: f"{v:.2f}")(z)
-
-        fig_corr = go.Figure(go.Heatmap(
-            z=z,
-            x=tickers,
-            y=tickers,
-            zmin=-1, zmax=1, zmid=0,
-            colorscale="RdYlGn",
-            text=text,
-            texttemplate="%{text}",
-            textfont={"size": 11},
-            colorbar={"title": "Correlation"},
-            hovertemplate="%{y} × %{x}: %{z:.2f}<extra></extra>",
-        ))
-        fig_corr.update_layout(
-            title={"text": f"{port_name} — Stock Correlation", "font": {"size": 14}},
-            xaxis={"side": "bottom"},
-            yaxis={"autorange": "reversed"},
-            height=max(300, 55 * len(tickers) + 100),
-            margin={"l": 60, "r": 60, "t": 60, "b": 60},
-        )
-        st.plotly_chart(fig_corr, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Monte Carlo
-    # -----------------------------------------------------------------------
-    st.subheader("🎲 Monte Carlo Simulation")
     rng = np.random.default_rng(42)
-    fig_mc = make_subplots(rows=n, cols=1,
-                           subplot_titles=[f"{nm} — Monte Carlo" for nm in daily_ret_all])
-    for i, (name, daily_ret) in enumerate(daily_ret_all.items(), start=1):
-        r       = daily_ret.dropna().values
-        sampled = rng.choice(r, size=(mc_sims, mc_days), replace=True)
-        paths   = np.cumprod(1 + sampled, axis=1) - 1
+    fig = make_subplots(
+        rows=n, cols=1,
+        subplot_titles=[f"{nm} — Monte Carlo ({label})" for nm in daily_ret_all],
+    )
+    days = np.arange(1, mc_days + 1)
 
-        days = np.arange(1, mc_days + 1)
-        p5, p50, p95 = _fan_chart(fig_mc, days, paths * 100, fill_rgb="70,130,180",
-                                  path_color="steelblue", median_color="navy",
-                                  row=i, show_legend=(i == 1))
-
-        # Zero reference line
-        fig_mc.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
-
-        # Annotations for final percentile values
-        for pct_val, lbl in [(p5[-1], "5th"), (p50[-1], "50th"), (p95[-1], "95th")]:
-            fig_mc.add_annotation(
-                x=mc_days, y=pct_val,
-                text=f"{pct_val:.1f}%", showarrow=False,
-                xanchor="left", font={"color": "navy", "size": 9},
-                row=i, col=1,
-            )
-
-        fig_mc.update_yaxes(title_text="Cumulative Return (%)", row=i, col=1)
-        fig_mc.update_xaxes(title_text="Trading Days", row=i, col=1)
-
-    fig_mc.update_layout(height=500 * n)
-    st.plotly_chart(fig_mc, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Monte Carlo — Student-t
-    # -----------------------------------------------------------------------
-    st.subheader("🎲 Monte Carlo Simulation (Student-t)")
-    rng_t = np.random.default_rng(42)
-    fig_mct = make_subplots(rows=n, cols=1,
-                            subplot_titles=[f"{nm} — Monte Carlo (Student-t)" for nm in daily_ret_all])
-    for i, (name, daily_ret) in enumerate(daily_ret_all.items(), start=1):
+    for i, (_name, daily_ret) in enumerate(daily_ret_all.items(), start=1):
         r = daily_ret.dropna().values
-        mu, sigma = r.mean(), r.std(ddof=1)
-        df_t, loc_t, scale_t = scipy.stats.t.fit(r)
+        fit_note = None
+        if model_key == "bootstrap":
+            sampled = rng.choice(r, size=(mc_sims, mc_days), replace=True)
+        elif model_key == "student_t":
+            df_t, loc_t, scale_t = scipy.stats.t.fit(r)
+            sampled = scipy.stats.t.rvs(
+                df=df_t, loc=loc_t, scale=scale_t,
+                size=(mc_sims, mc_days), random_state=rng,
+            )
+            fit_note = f"Ajuste: ν = {df_t:.1f}"
+        else:
+            loc_c, scale_c = scipy.stats.cauchy.fit(r)
+            sampled = scipy.stats.cauchy.rvs(
+                loc=loc_c, scale=scale_c,
+                size=(mc_sims, mc_days), random_state=rng,
+            )
+            sampled = np.clip(sampled, -0.5, 0.5)
+            fit_note = f"Ajuste: loc={loc_c:.4f}, scale={scale_c:.4f}"
 
-        sampled = scipy.stats.t.rvs(df=df_t, loc=loc_t, scale=scale_t,
-                                     size=(mc_sims, mc_days), random_state=rng_t)
         paths = np.cumprod(1 + sampled, axis=1) - 1
+        p5, p50, p95 = _fan_chart(
+            fig, days, paths * 100,
+            fill_rgb=fill_rgb, path_color=path_clr, median_color=med_clr,
+            row=i, show_legend=(i == 1),
+        )
+        fig.add_hline(y=0, line={"color": _CLR_REF, "dash": "dash", "width": 0.8}, row=i, col=1)
 
-        days = np.arange(1, mc_days + 1)
-        p5, p50, p95 = _fan_chart(fig_mct, days, paths * 100, fill_rgb="255,140,0",
-                                  path_color="darkorange", median_color="saddlebrown",
-                                  row=i, show_legend=(i == 1))
-
-        fig_mct.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
-
-        for pct_val, lbl in [(p5[-1], "5th"), (p50[-1], "50th"), (p95[-1], "95th")]:
-            fig_mct.add_annotation(
+        for pct_val in (p5[-1], p50[-1], p95[-1]):
+            fig.add_annotation(
                 x=mc_days, y=pct_val,
                 text=f"{pct_val:.1f}%", showarrow=False,
-                xanchor="left", font={"color": "saddlebrown", "size": 9},
+                xanchor="left", font={"color": ann_clr, "size": 10},
                 row=i, col=1,
             )
 
-        fig_mct.add_annotation(
-            x=0.01, y=0.98, xref="paper", yref="paper",
-            text=f"Fitted ν = {df_t:.1f}", showarrow=False,
-            font={"size": 10, "color": "saddlebrown"},
-            xanchor="left", yanchor="top",
-            row=i, col=1,
-        )
-
-        fig_mct.update_yaxes(title_text="Cumulative Return (%)", row=i, col=1)
-        fig_mct.update_xaxes(title_text="Trading Days", row=i, col=1)
-
-    fig_mct.update_layout(height=500 * n)
-    st.plotly_chart(fig_mct, width='stretch')
-
-    # -----------------------------------------------------------------------
-    # Monte Carlo — Cauchy
-    # -----------------------------------------------------------------------
-    st.subheader("🎲 Monte Carlo Simulation (Cauchy)")
-    rng_c = np.random.default_rng(42)
-    fig_mcc = make_subplots(rows=n, cols=1,
-                            subplot_titles=[f"{nm} — Monte Carlo (Cauchy)" for nm in daily_ret_all])
-    for i, (name, daily_ret) in enumerate(daily_ret_all.items(), start=1):
-        r = daily_ret.dropna().values
-        loc_c, scale_c = scipy.stats.cauchy.fit(r)
-
-        sampled = scipy.stats.cauchy.rvs(loc=loc_c, scale=scale_c,
-                                          size=(mc_sims, mc_days), random_state=rng_c)
-        sampled = np.clip(sampled, -0.5, 0.5)
-        paths = np.cumprod(1 + sampled, axis=1) - 1
-
-        days = np.arange(1, mc_days + 1)
-        p5, p50, p95 = _fan_chart(fig_mcc, days, paths * 100, fill_rgb="128,0,128",
-                                  path_color="purple", median_color="indigo",
-                                  row=i, show_legend=(i == 1))
-
-        fig_mcc.add_hline(y=0, line={"color": "black", "dash": "dash", "width": 0.8}, row=i, col=1)
-
-        for pct_val in [p5[-1], p50[-1], p95[-1]]:
-            fig_mcc.add_annotation(
-                x=mc_days, y=pct_val,
-                text=f"{pct_val:.1f}%", showarrow=False,
-                xanchor="left", font={"color": "indigo", "size": 9},
+        if fit_note:
+            fig.add_annotation(
+                x=0.01, y=0.98, xref="paper", yref="paper",
+                text=fit_note, showarrow=False,
+                font={"size": 10, "color": ann_clr},
+                xanchor="left", yanchor="top",
                 row=i, col=1,
             )
 
-        fig_mcc.add_annotation(
-            x=0.01, y=0.98, xref="paper", yref="paper",
-            text=f"Fitted loc={loc_c:.4f}, scale={scale_c:.4f}", showarrow=False,
-            font={"size": 10, "color": "indigo"},
-            xanchor="left", yanchor="top",
-            row=i, col=1,
-        )
+        fig.update_yaxes(title_text="Retorno Acumulado (%)", row=i, col=1)
+        fig.update_xaxes(title_text="Pregões", row=i, col=1)
 
-        fig_mcc.update_yaxes(title_text="Cumulative Return (%)", row=i, col=1)
-        fig_mcc.update_xaxes(title_text="Trading Days", row=i, col=1)
+    fig.update_layout(height=480 * n)
+    st.plotly_chart(fig, width="stretch")
 
-    fig_mcc.update_layout(height=500 * n)
-    st.plotly_chart(fig_mcc, width='stretch')
 
-    # -----------------------------------------------------------------------
-    # Hill Estimator — Extreme Value Analysis
-    # -----------------------------------------------------------------------
-    st.subheader("⛰️ Hill Estimator — Extreme Tail Risk")
+@st.fragment
+def _monte_carlo_section(daily_ret_all: dict[str, pd.Series]):
+    """Isolated fragment with its own controls and model selector."""
+    st.subheader("🎲 Simulação de Monte Carlo")
     st.caption(
-        "The Hill estimator ξ measures the heaviness of the loss tail. "
-        "Higher ξ → heavier tail → greater probability of extreme losses. "
-        "The Hill plot shows ξ across different numbers of upper-order statistics (k); "
-        "a stable plateau region indicates a reliable estimate."
+        "Simula trajetórias de retorno acumulado da carteira. Escolha um modelo de distribuição "
+        "ou compare os três (Bootstrap Histórico, Student-t e Cauchy)."
+    )
+
+    c_mod, c_sim, c_days = st.columns([2.4, 1, 1], vertical_alignment="bottom")
+    mc_choice = c_mod.segmented_control(
+        "Modelo de retorno",
+        ["Bootstrap Histórico", "Student-t", "Cauchy", "Comparar todos"],
+        default="Bootstrap Histórico",
+        key="mc_model_choice",
+    ) or "Bootstrap Histórico"
+    mc_sims = int(c_sim.number_input(
+        "Simulações", min_value=100, max_value=2000, value=500, step=100, key="mc_sims_tab",
+    ))
+    mc_days = int(c_days.number_input(
+        "Horizonte (pregões)", min_value=21, max_value=1260, value=252, step=21, key="mc_days_tab",
+    ))
+
+    models_to_run = list(_MC_MODELS.keys()) if mc_choice == "Comparar todos" else [mc_choice]
+    for model_label in models_to_run:
+        _plot_monte_carlo_model(daily_ret_all, model_label, mc_sims, mc_days)
+
+
+@st.fragment
+def _hill_estimator_section(daily_ret_all: dict[str, pd.Series]):
+    """Isolated fragment so adjusting Max k only recomputes the Hill plot/table."""
+    st.subheader("⛰️ Hill Estimator — Risco de Cauda Extrema")
+    st.caption(
+        "O estimador de Hill ξ mede o peso da cauda de perdas. Quanto maior ξ, "
+        "mais pesada a cauda e maior a probabilidade de perdas extremas. "
+        "Um platô estável no gráfico indica uma estimativa confiável."
     )
 
     k_max_hill = st.slider(
-        "Max k (order statistics)", min_value=10, max_value=300, value=150, step=10,
-        help="Number of largest losses used in the Hill plot.",
+        "Máx. k (estatísticas de ordem)", min_value=10, max_value=300, value=150, step=10,
+        help="Quantidade das maiores perdas diárias utilizadas no gráfico de Hill.",
     )
 
     fig_hill = go.Figure()
@@ -1471,160 +1370,541 @@ with tab_analysis:
 
         xi_stable = stable_tail_index(daily_ret, k_max=k_max_hill)
 
-        if xi_stable < 0.25:
-            risk_label = "Thin tail — low extreme-event risk"
-            risk_color = "green"
+        if pd.isna(xi_stable):
+            risk_label = "Dados insuficientes"
+        elif xi_stable < 0.25:
+            risk_label = "Cauda leve — baixo risco extremo"
         elif xi_stable < 0.50:
-            risk_label = "Moderate tail — some extreme-event risk"
-            risk_color = "orange"
+            risk_label = "Cauda moderada — risco extremo moderado"
         else:
-            risk_label = "Heavy tail — high extreme-event risk (variance may be infinite)"
-            risk_color = "red"
+            risk_label = "Cauda pesada — alto risco extremo (variância pode ser infinita)"
 
         hill_summary[name] = {
-            "Tail Index ξ (stable)": round(xi_stable, 4),
-            "Tail exponent α = 1/ξ": round(1 / xi_stable, 4) if xi_stable != 0 else float("nan"),
-            "Risk Assessment": risk_label,
+            "Índice de Cauda ξ (estável)": round(xi_stable, 4) if not pd.isna(xi_stable) else float("nan"),
+            "Expoente α = 1/ξ": (
+                round(1 / xi_stable, 4) if (not pd.isna(xi_stable) and xi_stable != 0) else float("nan")
+            ),
+            "Avaliação de Risco": risk_label,
         }
 
     # Reference lines
-    fig_hill.add_hline(y=0.25, line={"color": "green", "dash": "dot", "width": 1},
-                       annotation_text="ξ = 0.25 (thin/moderate boundary)",
+    fig_hill.add_hline(y=0.25, line={"color": _CLR_POS, "dash": "dot", "width": 1},
+                       annotation_text="ξ = 0,25 (leve / moderada)",
                        annotation_position="bottom right")
-    fig_hill.add_hline(y=0.50, line={"color": "orange", "dash": "dot", "width": 1},
-                       annotation_text="ξ = 0.50 (moderate/heavy boundary)",
+    fig_hill.add_hline(y=0.50, line={"color": _CLR_WARN, "dash": "dot", "width": 1},
+                       annotation_text="ξ = 0,50 (moderada / pesada)",
                        annotation_position="bottom right")
 
     fig_hill.update_layout(
-        title="Hill Plot — Tail Index ξ vs Number of Order Statistics (k)",
-        xaxis_title="k (number of largest losses)",
-        yaxis_title="ξ (tail index)",
+        title="Hill Plot — Índice de Cauda ξ vs. Número de Estatísticas de Ordem (k)",
+        xaxis_title="k (maiores perdas)",
+        yaxis_title="ξ (índice de cauda)",
         hovermode="x unified",
         height=420,
     )
-    st.plotly_chart(fig_hill, width='stretch')
+    st.plotly_chart(fig_hill, width="stretch")
 
     summary_df = pd.DataFrame(hill_summary).T
 
     def _color_risk(val):
-        if "Heavy" in str(val):
-            return "color: red; font-weight: bold"
-        if "Moderate" in str(val):
-            return "color: darkorange; font-weight: bold"
-        return "color: green; font-weight: bold"
+        text = str(val)
+        if "insuficientes" in text:
+            return f"color: {_CLR_MUTED}; font-weight: bold"
+        if "pesada" in text:
+            return f"color: {_CLR_NEG}; font-weight: bold"
+        if "moderada" in text:
+            return f"color: {_CLR_WARN}; font-weight: bold"
+        return f"color: {_CLR_POS}; font-weight: bold"
 
     st.dataframe(
-        summary_df.style.map(_color_risk, subset=["Risk Assessment"]),
-        width='stretch',
+        summary_df.style.map(_color_risk, subset=["Avaliação de Risco"]),
+        width="stretch",
     )
 
-    # -----------------------------------------------------------------------
-    # Per-stock tail risk
-    # -----------------------------------------------------------------------
-    st.subheader("⚖️ Per-Stock Tail Risk")
-    st.caption(
-        "Tabela ordenada por coassimetria, da pior para a melhor. O que cada coluna mede:\n\n"
-        "- **n** — pregões usados no cálculo. Estatística de cauda precisa de amostra: "
-        f"ações com menos de {MIN_TAIL_OBSERVATIONS} pregões vão para uma tabela separada, "
-        "porque os números delas não são comparáveis aos das demais.\n"
-        "- **Coskew** — coassimetria: como a ação se comporta nos dias de maior movimento "
-        "do mercado. Negativa significa que os piores retornos dela caem justamente na "
-        "turbulência — a assimetria que a diversificação não elimina.\n"
-        "- **Coskew (jack)** — a mesma coassimetria recalculada sem o único pregão de "
-        "maior influência. Se os dois valores forem muito diferentes, ou trocarem de "
-        "sinal, o indicador está apoiado em um dia só e não descreve o comportamento "
-        "típico da ação. Leia sempre os dois juntos.\n"
-        "- **β⁻** — beta medido só nos 20% piores dias do benchmark: quanto a ação cai "
-        "quando o mercado cai.\n"
-        "- **β⁺** — beta nos 20% melhores dias: quanto ela sobe quando o mercado sobe.\n"
-        "- **Δβ** — β⁻ menos β⁺. Positivo quer dizer que a ação cai mais do que sobe, a "
-        "pior assimetria possível dentro de uma carteira.\n"
-        "- **VaR 95% (%)** — perda diária superada em apenas 5% dos pregões, cerca de um "
-        "dia a cada vinte.\n"
-        "- **CVaR 95% (%)** — perda média nesses 5% piores dias. Sempre maior que o VaR.\n"
-        "- **VaR 99% (%)** — o mesmo a 1%, dois ou três dias por ano. É aqui que a cauda "
-        "de fato começa.\n"
-        "- **CVaR 99% (%)** — perda média no 1% pior: o número de dia de pânico.\n"
-        "- **CVaR⁻/⁺** — razão entre a perda média extrema e o ganho médio extremo. Acima "
-        "de 1, as quedas extremas são maiores que as altas extremas.\n"
-        "- **Skew (95% CI)** — assimetria simples com intervalo bootstrap, só como "
-        "referência: ela se apoia em um punhado de dias, e \"n.s.\" marca os casos em que "
-        "o intervalo contém zero, ou seja, indistinguíveis de uma distribuição simétrica.\n"
-        "- **ξ** — índice de cauda de Hill. Quanto maior, mais gorda a cauda: abaixo de "
-        "0,25 é leve, entre 0,25 e 0,50 moderada, e de 0,50 para cima é pesada (α = 1/ξ ≤ "
-        "2, variância possivelmente infinita).\n"
-        "- **Período** — primeiro e último pregão com preço disponível. Ações com janelas "
-        "diferentes viveram mercados diferentes, então comparar as linhas entre si só faz "
-        "sentido quando os períodos coincidem."
-    )
 
-    def _grey(_val):
-        return "color: gray"
+def _render_analysis():
+    if not st.session_state.get("run_analysis"):
+        st.info("Configure suas carteiras em **🗂️ Montar Carteiras** e execute a análise.")
+        if st.button("▶ Executar Análise agora", type="primary", key="btn_run_in_analysis"):
+            st.session_state["run_analysis"] = True
+            st.rerun()
+        return
 
-    def _tail_table(rows: dict) -> pd.DataFrame:
-        # Worst coskewness first — the assets that hurt the portfolio in a crisis.
-        return pd.DataFrame.from_dict(rows, orient="index").sort_values("Coskew")
+    if start_date >= end_date:
+        st.error("A data inicial deve ser anterior à data final.")
+        return
 
-    for port_name, purchases in portfolios.items():
-        rows: dict[str, dict] = {}
-        short_rows: dict[str, dict] = {}
-        skipped: list[str] = []
+    if not benchmark:
+        st.error("Informe um ticker de benchmark na barra lateral.")
+        return
 
-        for ticker in sorted({p["ticker"] for p in purchases}):
-            if ticker not in prices.columns:
-                skipped.append(ticker)
+    portfolios = {k: v for k, v in st.session_state.portfolios.items() if v}
+    if not portfolios:
+        st.error("Adicione pelo menos uma carteira com ativos antes de executar a análise.")
+        return
+
+    start_str = start_date.strftime("%Y-%m-%d")
+    end_str   = end_date.strftime("%Y-%m-%d")
+
+    with st.spinner("Baixando cotações…"):
+        all_tickers = tuple(sorted(
+            {p["ticker"] for purchases in portfolios.values() for p in purchases} | {benchmark}
+        ))
+        try:
+            prices = _cached_close_prices(all_tickers, start_str, end_str)
+        except PRICE_FETCH_ERRORS as e:
+            st.error(f"Falha ao baixar preços: {e}")
+            return
+
+    if benchmark not in prices.columns or prices[benchmark].dropna().empty:
+        st.error(f"Não foram encontrados dados de preço para o benchmark **{benchmark}** em {start_str} → {end_str}.")
+        return
+
+    benchmark_returns = prices[benchmark].pct_change(fill_method=None).dropna()
+    if benchmark_returns.empty:
+        st.error(f"Observações insuficientes para o benchmark **{benchmark}**.")
+        return
+
+    bm_cagr = annualised_return(benchmark_returns)
+    benchmark_cum = cumulative_returns(benchmark_returns)
+    bm_cum_last = float(benchmark_cum.iloc[-1] * 100) if not benchmark_cum.empty else 0.0
+
+    metrics       = {}
+    cum_ret_all   = {}
+    daily_ret_all = {}
+
+    for name, purchases in portfolios.items():
+        weights = _portfolio_weights(purchases)
+        if not weights:
+            continue
+        missing_t = [t for t in weights if t not in prices.columns or prices[t].dropna().empty]
+        if missing_t:
+            st.warning(f"{name}: ativos sem dados ignorados: {', '.join(sorted(missing_t))}")
+            weights = {t: w for t, w in weights.items() if t not in missing_t}
+            if not weights:
                 continue
-            stock_ret = prices[ticker].pct_change(fill_method=None).dropna()
-            if len(stock_ret) < MIN_COMPUTABLE_OBSERVATIONS:
-                skipped.append(ticker)
-                continue
 
-            beta_dn, beta_up = conditional_betas(stock_ret, benchmark_returns)
-            skew, skew_lo, skew_hi = skewness_ci(stock_ret)
-            skew_text = f"{skew:+.2f} [{skew_lo:+.2f}, {skew_hi:+.2f}]"
-            if skew_lo <= 0 <= skew_hi:
-                skew_text += " n.s."
-
-            span = prices[ticker].dropna().index
-            record = {
-                "n":              len(stock_ret),
-                "Coskew":         round(coskewness(stock_ret, benchmark_returns), 3),
-                "Coskew (jack)":  round(coskewness_jackknife(stock_ret, benchmark_returns), 3),
-                "β⁻":             round(beta_dn, 3),
-                "β⁺":             round(beta_up, 3),
-                "Δβ":             round(beta_dn - beta_up, 3),
-                "VaR 95% (%)":    round(var(stock_ret, 0.95) * 100, 2),
-                "CVaR 95% (%)":   round(cvar(stock_ret, 0.95) * 100, 2),
-                "VaR 99% (%)":    round(var(stock_ret, 0.99) * 100, 2),
-                "CVaR 99% (%)":   round(cvar(stock_ret, 0.99) * 100, 2),
-                "CVaR⁻/⁺":        round(tail_ratio(stock_ret), 3),
-                "Skew (95% CI)":  skew_text,
-                "ξ":              round(stable_tail_index(stock_ret), 3),
-                "Período":        f"{span.min():%Y-%m} → {span.max():%Y-%m}",
-            }
-
-            target = rows if len(stock_ret) >= MIN_TAIL_OBSERVATIONS else short_rows
-            target[ticker] = record
-
-        if not rows and not short_rows:
-            st.caption(f"{port_name}: sem histórico suficiente para métricas de cauda.")
+        ret = build_portfolio_returns(prices, weights)
+        if ret.empty:
+            st.warning(f"{name}: sem pregões em comum no período {start_str} → {end_str}.")
             continue
 
-        st.markdown(f"**{port_name}**")
+        cum = cumulative_returns(ret)
+        cum_ret_all[name]   = cum
+        daily_ret_all[name] = ret
 
-        if rows:
-            st.dataframe(_tail_table(rows), width='stretch')
+        beta  = portfolio_beta(ret, benchmark_returns)
+        alpha = portfolio_alpha(ret, benchmark_returns, beta, rfr)
+        rec   = drawdown_recovery_days(ret)
 
-        if short_rows:
-            st.warning(
-                f"Histórico curto (menos de {MIN_TAIL_OBSERVATIONS} pregões): "
-                f"**{', '.join(sorted(short_rows))}**. Os números abaixo são "
-                "instáveis e não se comparam aos da tabela acima."
+        # Volatility drag: arithmetic ann. return − geometric ann. return (CAGR).
+        # Exact form, not the σ²/2 approximation — works for fat-tailed series too.
+        arith_ann_return = ret.mean() * 252
+        geom_ann_return  = annualised_return(ret)
+        vol_drag         = arith_ann_return - geom_ann_return
+
+        metrics[name] = {
+            "CAGR (%)":                       round(geom_ann_return * 100, 2),
+            "Retorno Acum. (%)":              round(cum.iloc[-1] * 100, 2),
+            f"CAGR {benchmark} (%)":          round(bm_cagr * 100, 2),
+            "Volatilidade Anual (%)":         round(annualised_volatility(ret) * 100, 2),
+            "Volatility Drag (%)":            round(vol_drag * 100, 2),
+            "Sharpe":                         round(sharpe_ratio(ret, rfr), 4),
+            "Sortino":                        round(sortino_ratio(ret, rfr), 4),
+            "Calmar":                         round(calmar_ratio(ret), 4),
+            "Max Drawdown (%)":               round(max_drawdown(ret) * 100, 2),
+            "Recuperação Max DD (pregões)":   rec if rec is not None else "Não recuperado",
+            "VaR 95% (%)":                    round(var(ret, 0.95) * 100, 2),
+            "CVaR 95% (%)":                   round(cvar(ret, 0.95) * 100, 2),
+            f"Beta (vs. {benchmark})":        round(beta, 4),
+            f"Alpha (%) (vs. {benchmark})":   round(alpha * 100, 2),
+            f"Correlação (vs. {benchmark})":  round(portfolio_correlation(ret, benchmark_returns), 4),
+        }
+
+    if not daily_ret_all:
+        st.warning(
+            "Nenhuma carteira com posições abertas e histórico válido para analisar. "
+            "Verifique as posições em aberto e o período selecionado."
+        )
+        return
+
+    metrics_df = pd.DataFrame(metrics).T
+    n = len(daily_ret_all)
+    port_names = list(daily_ret_all.keys())
+
+    sub_overview, sub_dd, sub_mc, sub_tail = st.tabs([
+        "📊 Visão Geral",
+        "🌊 Drawdown & Mensal",
+        "🎲 Monte Carlo",
+        "⚖️ Correlação & Cauda",
+    ])
+
+    # =======================================================================
+    # SUB-TAB 1 — Visão Geral
+    # =======================================================================
+    with sub_overview:
+        # Headline KPI cards for the selected portfolio
+        focus_port = port_names[0]
+        if len(port_names) > 1:
+            focus_port = st.segmented_control(
+                "Carteira em destaque nos KPIs",
+                port_names,
+                default=port_names[0],
+                key="analysis_kpi_port",
+            ) or port_names[0]
+
+        row_kpi = metrics[focus_port]
+        cagr_diff = row_kpi["CAGR (%)"] - row_kpi[f"CAGR {benchmark} (%)"]
+        cum_diff = row_kpi["Retorno Acum. (%)"] - bm_cum_last
+
+        with st.container(border=True):
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric(
+                "CAGR",
+                f"{row_kpi['CAGR (%)']:+.2f}%",
+                delta=f"{cagr_diff:+.2f} pp vs {benchmark}",
             )
-            st.dataframe(_tail_table(short_rows).style.map(_grey), width='stretch')
-
-        if skipped:
-            st.caption(
-                f"Sem dados suficientes para calcular ({MIN_COMPUTABLE_OBSERVATIONS} "
-                f"pregões no mínimo): {', '.join(sorted(skipped))}."
+            k2.metric(
+                "Retorno Acumulado",
+                f"{row_kpi['Retorno Acum. (%)']:+.2f}%",
+                delta=f"{cum_diff:+.2f} pp vs {benchmark}",
             )
+            k3.metric("Sharpe", f"{row_kpi['Sharpe']:.2f}", help="Retorno excedente anualizado por unidade de volatilidade.")
+            k4.metric("Volatilidade Anual", f"{row_kpi['Volatilidade Anual (%)']:.2f}%")
+            k5.metric(
+                "Max Drawdown",
+                f"{row_kpi['Max Drawdown (%)']:.2f}%",
+                delta=f"Recup.: {row_kpi['Recuperação Max DD (pregões)']} pregões"
+                if isinstance(row_kpi["Recuperação Max DD (pregões)"], int)
+                else str(row_kpi["Recuperação Max DD (pregões)"]),
+                delta_color="off",
+            )
+
+        # Metrics comparison table
+        st.subheader("📊 Métricas Comparativas")
+        st.dataframe(
+            metrics_df,
+            column_config={
+                "CAGR (%)": st.column_config.NumberColumn(format="%.2f%%", help="Retorno composto anualizado."),
+                "Retorno Acum. (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                f"CAGR {benchmark} (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "Volatilidade Anual (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "Volatility Drag (%)": st.column_config.NumberColumn(
+                    format="%.2f%%", help="Diferença entre retorno aritmético anualizado e CAGR.",
+                ),
+                "Sharpe": st.column_config.NumberColumn(format="%.2f"),
+                "Sortino": st.column_config.NumberColumn(format="%.2f"),
+                "Calmar": st.column_config.NumberColumn(format="%.2f"),
+                "Max Drawdown (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "VaR 95% (%)": st.column_config.NumberColumn(format="%.2f%%", help="Perda diária a 95% de confiança."),
+                "CVaR 95% (%)": st.column_config.NumberColumn(format="%.2f%%", help="Perda média nos 5% piores pregões."),
+            },
+            width="stretch",
+        )
+
+        # Cumulative returns
+        st.subheader("📈 Retorno Acumulado")
+        fig_cum = go.Figure()
+        for name, cr in cum_ret_all.items():
+            fig_cum.add_trace(go.Scatter(x=cr.index, y=(cr * 100).round(2), mode="lines", name=name))
+        fig_cum.add_trace(go.Scatter(
+            x=benchmark_cum.index, y=(benchmark_cum * 100).round(2),
+            mode="lines", name=benchmark,
+            line={"color": _CLR_MUTED, "dash": "dash"},
+        ))
+        fig_cum.add_hline(y=0, line={"color": _CLR_NEG, "dash": "dash", "width": 1})
+        fig_cum.update_layout(
+            title=f"Retorno Acumulado ({start_str} → {end_str})",
+            xaxis_title="Data",
+            yaxis_title="Retorno Acumulado (%)",
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_cum, width="stretch")
+
+        # Rolling annualised volatility
+        st.subheader("📉 Volatilidade Anualizada Móvel")
+        fig_vol = go.Figure()
+        for name, daily_ret in daily_ret_all.items():
+            roll_vol = daily_ret.rolling(roll_window).std() * np.sqrt(252) * 100
+            fig_vol.add_trace(go.Scatter(x=roll_vol.index, y=roll_vol.round(2), mode="lines", name=name))
+        bm_roll_vol = benchmark_returns.rolling(roll_window).std() * np.sqrt(252) * 100
+        fig_vol.add_trace(go.Scatter(
+            x=bm_roll_vol.index, y=bm_roll_vol.round(2),
+            mode="lines", name=benchmark,
+            line={"color": _CLR_MUTED, "dash": "dash"},
+        ))
+        fig_vol.update_layout(
+            title=f"Volatilidade Anualizada Móvel (janela de {roll_window} pregões)",
+            xaxis_title="Data",
+            yaxis_title="Volatilidade Anualizada (%)",
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_vol, width="stretch")
+
+    # =======================================================================
+    # SUB-TAB 2 — Drawdown & Mensal
+    # =======================================================================
+    with sub_dd:
+        st.subheader("🌊 Underwater Chart (Drawdown a partir do Topo)")
+        fig_uw = make_subplots(
+            rows=n, cols=1, shared_xaxes=False,
+            subplot_titles=[f"{nm} — Drawdown" for nm in daily_ret_all],
+        )
+        for i, (name, daily_ret) in enumerate(daily_ret_all.items(), start=1):
+            cum      = (1 + daily_ret).cumprod()
+            peak     = cum.cummax()
+            drawdown = (cum - peak) / peak * 100
+
+            max_dd      = drawdown.min()
+            max_dd_date = drawdown.idxmin()
+
+            fig_uw.add_trace(go.Scatter(
+                x=drawdown.index, y=drawdown.round(2),
+                fill="tozeroy", fillcolor="rgba(248,113,113,0.28)",
+                line={"color": _CLR_NEG, "width": 1.0},
+                name=name, showlegend=False,
+            ), row=i, col=1)
+            fig_uw.add_hline(y=0, line={"color": _CLR_REF, "dash": "dash", "width": 0.8}, row=i, col=1)
+            fig_uw.add_annotation(
+                x=max_dd_date, y=max_dd,
+                text=f"Max DD: {max_dd:.1f}%",
+                showarrow=True, arrowhead=2, arrowcolor="#fca5a5",
+                font={"color": "#fca5a5", "size": 10},
+                row=i, col=1,
+            )
+            fig_uw.update_yaxes(title_text="Drawdown (%)", ticksuffix="%", row=i, col=1)
+            fig_uw.update_xaxes(title_text="Data", row=i, col=1)
+
+        fig_uw.update_layout(height=380 * n)
+        st.plotly_chart(fig_uw, width="stretch")
+
+        st.subheader("🗓️ Mapa de Calor — Retornos Mensais")
+        heatmap_items = list(daily_ret_all.items()) + [(benchmark, benchmark_returns)]
+        for name, daily_ret in heatmap_items:
+            draw_heatmap_plotly(name, daily_ret)
+
+        st.subheader("📅 Consistência Mensal")
+        bm_monthly_pct = ((1 + benchmark_returns).resample("ME").prod() - 1) * 100
+        consistency_rows = {}
+        for name, daily_ret in daily_ret_all.items():
+            monthly = (1 + daily_ret).resample("ME").prod() - 1
+            monthly_pct = monthly * 100
+            port_aligned, bm_aligned = monthly_pct.align(bm_monthly_pct, join="inner")
+            consistency_rows[name] = {
+                "Meses Positivos":         int((monthly_pct > 0).sum()),
+                "Meses Negativos":         int((monthly_pct < 0).sum()),
+                "Melhor Mês (%)":          round(monthly_pct.max(), 2),
+                "Pior Mês (%)":            round(monthly_pct.min(), 2),
+                f"Meses acima {benchmark}": int((port_aligned > bm_aligned).sum()),
+                f"Meses abaixo {benchmark}": int((port_aligned < bm_aligned).sum()),
+            }
+        st.dataframe(pd.DataFrame(consistency_rows).T, width="stretch")
+
+        st.subheader("🏆 Melhor e Pior Ação por Mês")
+        port_tickers = sorted({
+            p["ticker"] for purchases in portfolios.values() for p in purchases
+            if p["ticker"] in prices.columns
+        })
+        if port_tickers:
+            ticker_prices = prices[port_tickers]
+            monthly_ticker = ticker_prices.resample("ME").last().pct_change(fill_method=None).dropna(how="all") * 100
+
+            top_rows = []
+            for dt, row in monthly_ticker.iterrows():
+                valid = row.dropna()
+                if valid.empty:
+                    continue
+                best_ticker = valid.idxmax()
+                top_rows.append({
+                    "Mês": dt.strftime("%b %Y"),
+                    "Melhor Ativo": best_ticker,
+                    "Retorno (%)": round(valid[best_ticker], 2),
+                    "Pior Ativo": valid.idxmin(),
+                    "Pior Retorno (%)": round(valid.min(), 2),
+                })
+
+            if top_rows:
+                top_df = pd.DataFrame(top_rows).set_index("Mês")
+
+                def color_return(val):
+                    color = _CLR_POS if val > 0 else _CLR_NEG
+                    return f"color: {color}; font-weight: bold"
+
+                st.dataframe(
+                    top_df.style
+                        .map(color_return, subset=["Retorno (%)", "Pior Retorno (%)"])
+                        .format({"Retorno (%)": "{:+.2f}%", "Pior Retorno (%)": "{:+.2f}%"}),
+                    width="stretch",
+                )
+
+    # =======================================================================
+    # SUB-TAB 3 — Monte Carlo (isolated fragment)
+    # =======================================================================
+    with sub_mc:
+        _monte_carlo_section(daily_ret_all)
+
+    # =======================================================================
+    # SUB-TAB 4 — Correlação & Risco de Cauda
+    # =======================================================================
+    with sub_tail:
+        st.subheader("🔗 Correlação entre Ações")
+        for port_name, purchases in portfolios.items():
+            tickers = sorted({p["ticker"] for p in purchases if p["ticker"] in prices.columns})
+            if len(tickers) < 2:
+                st.caption(f"{port_name}: são necessários ao menos 2 ativos com histórico para correlação.")
+                continue
+
+            corr = prices[tickers].pct_change(fill_method=None).dropna().corr()
+            z    = corr.values
+            text = [["" if np.isnan(v) else f"{v:.2f}" for v in row] for row in z]
+
+            fig_corr = go.Figure(go.Heatmap(
+                z=z,
+                x=tickers,
+                y=tickers,
+                zmin=-1, zmax=1, zmid=0,
+                colorscale="RdYlGn",
+                text=text,
+                texttemplate="%{text}",
+                textfont={"size": 11},
+                colorbar={"title": "Correlação"},
+                hovertemplate="%{y} × %{x}: %{z:.2f}<extra></extra>",
+            ))
+            fig_corr.update_layout(
+                title={"text": f"{port_name} — Correlação entre Ações", "font": {"size": 14}},
+                xaxis={"side": "bottom"},
+                yaxis={"autorange": "reversed"},
+                height=max(300, 55 * len(tickers) + 100),
+                margin={"l": 60, "r": 60, "t": 60, "b": 60},
+            )
+            st.plotly_chart(fig_corr, width="stretch")
+
+        st.divider()
+        _hill_estimator_section(daily_ret_all)
+        st.divider()
+
+        # Per-stock tail risk
+        st.subheader("⚖️ Risco de Cauda por Ação")
+        st.caption(
+            "Tabela ordenada por coassimetria (da pior para a melhor). "
+            "Passe o mouse sobre os cabeçalhos ou abra o glossário abaixo para detalhes."
+        )
+        with st.expander("📖 Como interpretar as colunas", expanded=False):
+            st.markdown(
+                f"- **n** — pregões usados no cálculo. Ações com menos de {MIN_TAIL_OBSERVATIONS} "
+                "pregões vão para uma tabela separada, pois os números não são comparáveis.\n"
+                "- **Coskew** — coassimetria: comportamento da ação nos dias de maior movimento do "
+                "mercado. Negativa significa que os piores retornos ocorrem justamente na turbulência.\n"
+                "- **Coskew (jack)** — coassimetria recalculada sem o único pregão de maior influência. "
+                "Se diferir muito de Coskew (ou trocar de sinal), o indicador depende de um único dia.\n"
+                "- **β⁻** — beta medido apenas nos 20% piores dias do benchmark.\n"
+                "- **β⁺** — beta nos 20% melhores dias do benchmark.\n"
+                "- **Δβ** — β⁻ menos β⁺. Positivo indica que a ação cai mais do que sobe.\n"
+                "- **VaR 95% / 99% (%)** — perda diária superada em 5% ou 1% dos pregões.\n"
+                "- **CVaR 95% / 99% (%)** — perda média nos 5% ou 1% piores pregões.\n"
+                "- **CVaR⁻/⁺** — razão entre a perda média extrema e o ganho médio extremo (> 1 indica assimetria negativa).\n"
+                "- **Skew (95% CI)** — assimetria simples com intervalo bootstrap; `n.s.` indica intervalo contendo zero.\n"
+                "- **ξ** — índice de cauda de Hill (< 0,25 leve; 0,25–0,50 moderada; ≥ 0,50 pesada).\n"
+                "- **Período** — primeiro e último pregão com preço disponível."
+            )
+
+        tail_col_config = {
+            "n": st.column_config.NumberColumn(help="Número de pregões usados no cálculo."),
+            "Coskew": st.column_config.NumberColumn(
+                format="%.3f", help="Coassimetria com o benchmark. Negativa = piores quedas em dias de crise.",
+            ),
+            "Coskew (jack)": st.column_config.NumberColumn(
+                format="%.3f", help="Coskew sem o pregão de maior influência (teste de robustez).",
+            ),
+            "β⁻": st.column_config.NumberColumn(format="%.3f", help="Beta nos 20% piores dias do benchmark."),
+            "β⁺": st.column_config.NumberColumn(format="%.3f", help="Beta nos 20% melhores dias do benchmark."),
+            "Δβ": st.column_config.NumberColumn(format="%.3f", help="β⁻ − β⁺. Positivo indica que cai mais do que sobe."),
+            "VaR 95% (%)": st.column_config.NumberColumn(format="%.2f%%", help="Perda diária a 95% de confiança."),
+            "CVaR 95% (%)": st.column_config.NumberColumn(format="%.2f%%", help="Perda média nos 5% piores dias."),
+            "VaR 99% (%)": st.column_config.NumberColumn(format="%.2f%%", help="Perda diária a 99% de confiança."),
+            "CVaR 99% (%)": st.column_config.NumberColumn(format="%.2f%%", help="Perda média no 1% pior dos dias."),
+            "CVaR⁻/⁺": st.column_config.NumberColumn(format="%.3f", help="Razão perda extrema / ganho extremo (> 1 é desfavorável)."),
+            "Skew (95% CI)": st.column_config.TextColumn(help="Assimetria com IC 95% bootstrap ('n.s.' = inclui zero)."),
+            "ξ": st.column_config.NumberColumn(format="%.3f", help="Índice de cauda de Hill (<0,25 leve; ≥0,50 pesada)."),
+            "Período": st.column_config.TextColumn(help="Janela efetiva de preços disponíveis."),
+        }
+
+        def _grey(_val):
+            return f"color: {_CLR_MUTED}"
+
+        def _tail_table(rows: dict) -> pd.DataFrame:
+            # Worst coskewness first — the assets that hurt the portfolio in a crisis.
+            return pd.DataFrame.from_dict(rows, orient="index").sort_values("Coskew")
+
+        for port_name, purchases in portfolios.items():
+            rows: dict[str, dict] = {}
+            short_rows: dict[str, dict] = {}
+            skipped: list[str] = []
+
+            for ticker in sorted({p["ticker"] for p in purchases}):
+                if ticker not in prices.columns:
+                    skipped.append(ticker)
+                    continue
+                stock_ret = prices[ticker].pct_change(fill_method=None).dropna()
+                if len(stock_ret) < MIN_COMPUTABLE_OBSERVATIONS:
+                    skipped.append(ticker)
+                    continue
+
+                beta_dn, beta_up = conditional_betas(stock_ret, benchmark_returns)
+                skew, skew_lo, skew_hi = skewness_ci(stock_ret)
+                skew_text = f"{skew:+.2f} [{skew_lo:+.2f}, {skew_hi:+.2f}]"
+                if skew_lo <= 0 <= skew_hi:
+                    skew_text += " n.s."
+
+                span = prices[ticker].dropna().index
+                xi_val = stable_tail_index(stock_ret)
+                record = {
+                    "n":              len(stock_ret),
+                    "Coskew":         round(coskewness(stock_ret, benchmark_returns), 3),
+                    "Coskew (jack)":  round(coskewness_jackknife(stock_ret, benchmark_returns), 3),
+                    "β⁻":             round(beta_dn, 3),
+                    "β⁺":             round(beta_up, 3),
+                    "Δβ":             round(beta_dn - beta_up, 3),
+                    "VaR 95% (%)":    round(var(stock_ret, 0.95) * 100, 2),
+                    "CVaR 95% (%)":   round(cvar(stock_ret, 0.95) * 100, 2),
+                    "VaR 99% (%)":    round(var(stock_ret, 0.99) * 100, 2),
+                    "CVaR 99% (%)":   round(cvar(stock_ret, 0.99) * 100, 2),
+                    "CVaR⁻/⁺":        round(tail_ratio(stock_ret), 3),
+                    "Skew (95% CI)":  skew_text,
+                    "ξ":              round(xi_val, 3) if not pd.isna(xi_val) else float("nan"),
+                    "Período":        f"{span.min():%Y-%m} → {span.max():%Y-%m}",
+                }
+
+                target = rows if len(stock_ret) >= MIN_TAIL_OBSERVATIONS else short_rows
+                target[ticker] = record
+
+            if not rows and not short_rows:
+                st.caption(f"{port_name}: sem histórico suficiente para métricas de cauda.")
+                continue
+
+            st.markdown(f"**{port_name}**")
+
+            if rows:
+                st.dataframe(_tail_table(rows), column_config=tail_col_config, width="stretch")
+
+            if short_rows:
+                st.warning(
+                    f"Histórico curto (menos de {MIN_TAIL_OBSERVATIONS} pregões): "
+                    f"**{', '.join(sorted(short_rows))}**. Os números abaixo são "
+                    "instáveis e não se comparam aos da tabela acima."
+                )
+                st.dataframe(
+                    _tail_table(short_rows).style.map(_grey),
+                    column_config=tail_col_config,
+                    width="stretch",
+                )
+
+            if skipped:
+                st.caption(
+                    f"Sem dados suficientes para calcular ({MIN_COMPUTABLE_OBSERVATIONS} "
+                    f"pregões no mínimo): {', '.join(sorted(skipped))}."
+                )
+
+
+with tab_analysis:
+    _render_analysis()
