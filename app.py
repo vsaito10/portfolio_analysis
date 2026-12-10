@@ -13,6 +13,7 @@ from portfolio import (
     annualised_volatility,
     build_portfolio_returns,
     calmar_ratio,
+    compute_allocation_strategies,
     conditional_betas,
     coskewness,
     coskewness_jackknife,
@@ -410,6 +411,428 @@ def _close_price_on(ticker: str, date_str: str) -> float | None:
             return float(s.iloc[0])
     return None
 
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_allocations(
+    returns: pd.DataFrame,
+    risk_free_rate: float,
+    hrp_linkage: str,
+    prior_weights: tuple[tuple[str, float], ...] | None = None,
+) -> dict:
+    return compute_allocation_strategies(
+        returns,
+        risk_free_rate=risk_free_rate,
+        hrp_linkage=hrp_linkage,
+        prior_weights=dict(prior_weights) if prior_weights else None,
+    )
+
+
+_ALLOC_FAMILIES: dict[str, list[str]] = {
+    "Clássicos (Baseados em Retorno e Risco)": [
+        "Markowitz (Máximo Sharpe)",
+        "Black-Litterman",
+        "Kelly Criterion",
+    ],
+    "Baseados em Risco (Ignoram Retornos Esperados)": [
+        "Equal Weight (1/N)",
+        "Global Minimum Variance (GMVP)",
+        "Inverse Volatility / Inverse Variance (IVP)",
+        "Risk Parity / ERC",
+    ],
+    "Família Hierárquica e Machine Learning": [
+        "HRP (Hierarchical Risk Parity)",
+        "HERC (Hierarchical Equal Risk Contribution)",
+        "NCO (Nested Clustered Optimization)",
+    ],
+    "Foco em Risco de Cauda e Robustez": [
+        "Mean-CVaR (Conditional Value at Risk)",
+        "Otimização Robusta (Robust Optimization)",
+        "Resampled Efficiency (Michaud)",
+    ],
+}
+
+_ALGO_TO_FAMILY: dict[str, str] = {
+    algo: fam for fam, algos in _ALLOC_FAMILIES.items() for algo in algos
+}
+
+_ALGO_SHORT_NAMES: dict[str, str] = {
+    "Markowitz (Máximo Sharpe)":                  "Markowitz",
+    "Black-Litterman":                            "Black-Litterman",
+    "Kelly Criterion":                            "Kelly",
+    "Equal Weight (1/N)":                         "1/N",
+    "Global Minimum Variance (GMVP)":             "GMVP",
+    "Inverse Volatility / Inverse Variance (IVP)": "IVP",
+    "Risk Parity / ERC":                          "ERC",
+    "HRP (Hierarchical Risk Parity)":             "HRP",
+    "HERC (Hierarchical Equal Risk Contribution)": "HERC",
+    "NCO (Nested Clustered Optimization)":        "NCO",
+    "Mean-CVaR (Conditional Value at Risk)":      "Mean-CVaR",
+    "Otimização Robusta (Robust Optimization)":   "Robusta",
+    "Resampled Efficiency (Michaud)":             "Michaud",
+}
+
+_ALLOC_DESCRIPTIONS: dict[str, str] = {
+    "Markowitz (Máximo Sharpe)": (
+        "**Markowitz (Máximo Sharpe / Tangência):** maximiza o retorno excedente histórico por "
+        "unidade de risco usando a taxa livre de risco da barra lateral (sensível a estimativas de retorno)."
+    ),
+    "Black-Litterman": (
+        "**Black-Litterman:** combina os retornos implícitos de equilíbrio da sua carteira atual "
+        "(prior) com os retornos históricos observados (visões) ponderados pela incerteza, gerando "
+        "pesos mais estáveis e menos extremos que Markowitz puro."
+    ),
+    "Kelly Criterion": (
+        "**Kelly Criterion (multivariado, long-only):** maximiza a taxa de crescimento geométrico "
+        "esperada (log-retorno médio) da carteira sem alavancagem."
+    ),
+    "Equal Weight (1/N)": (
+        "**Equal Weight (1/N):** distribui exatamente a mesma fração de capital em cada ativo."
+    ),
+    "Global Minimum Variance (GMVP)": (
+        "**Global Minimum Variance (GMVP):** encontra a combinação long-only de menor volatilidade "
+        "histórica total na fronteira eficiente, ignorando retornos esperados."
+    ),
+    "Inverse Volatility / Inverse Variance (IVP)": (
+        "**Inverse Variance Portfolio (IVP):** pondera cada ativo inversamente à sua variância "
+        "histórica ($1/\\sigma_i^2$), dando mais peso a ativos menos voláteis sem usar correlações."
+    ),
+    "Risk Parity / ERC": (
+        "**Risk Parity / Equal Risk Contribution (ERC):** calibra os pesos para que cada ativo "
+        "contribua com exatamente a mesma parcela da volatilidade total da carteira."
+    ),
+    "HRP (Hierarchical Risk Parity)": (
+        "**Hierarchical Risk Parity (López de Prado, 2016):** agrupa ativos correlacionados em "
+        "uma árvore hierárquica e distribui o capital por bisseção recursiva inversa à variância "
+        "de cada cluster — evita a instabilidade da inversão da matriz de covariância."
+    ),
+    "HERC (Hierarchical Equal Risk Contribution)": (
+        "**Hierarchical Equal Risk Contribution (Raffinot, 2018):** percorre os ramos reais do "
+        "dendrograma até o número ótimo de clusters (via silhouette), aloca risco entre ramos e "
+        "aplica paridade de risco ingênua (IVP) dentro de cada cluster."
+    ),
+    "NCO (Nested Clustered Optimization)": (
+        "**Nested Clustered Optimization (López de Prado, 2019):** otimiza a variância mínima "
+        "primeiro dentro de cada cluster de ativos correlacionados e depois entre os clusters "
+        "reduzidos, eliminando a instabilidade numérica de Markowitz."
+    ),
+    "Mean-CVaR (Conditional Value at Risk)": (
+        "**Mean-CVaR (Rockafellar & Uryasev, 2000):** minimiza diretamente a perda média nos 5% "
+        "piores pregões (CVaR 95%) via programação linear exata, preservando retorno esperado "
+        "pelo menos igual ao de pesos iguais (1/N)."
+    ),
+    "Otimização Robusta (Robust Optimization)": (
+        "**Otimização Robusta (pior caso elipsoidal):** penaliza explicitamente o erro de estimação "
+        "dos retornos esperados (elipsoide de confiança 90%) e aplica *shrinkage* na matriz de "
+        "covariância, evitando apostas concentradas em estimativas ruidosas."
+    ),
+    "Resampled Efficiency (Michaud)": (
+        "**Resampled Efficiency (Richard Michaud, 1998):** gera 100 reamostragens Monte Carlo "
+        "dos retornos históricos, resolve a carteira tangente de Markowitz em cada cenário e "
+        "calcula a média dos pesos ótimos — suavizando soluções extremas."
+    ),
+}
+
+
+@st.fragment
+def _allocation_optimizer_section(
+    port_name: str,
+    net_shares: dict[str, float],
+    cost_basis: dict[str, float],
+    latest_prices: dict[str, float],
+    cur_sym: str,
+    rfr_rate: float,
+):
+    """Compare current portfolio weights against Classic, Risk-Based and Hierarchical/ML algorithms."""
+    st.markdown("#### 🧠 Alocação Sugerida — Algoritmos de Otimização")
+    open_tickers = tuple(sorted(net_shares.keys()))
+    if len(open_tickers) < 2:
+        st.caption("Adicione pelo menos **2 ativos em aberto** para calcular os algoritmos de alocação.")
+        return
+
+    family_names = list(_ALLOC_FAMILIES.keys())
+    r1_fam, r1_algo = st.columns([1.6, 1.6], vertical_alignment="bottom")
+    sel_family = r1_fam.selectbox(
+        "Família de algoritmos",
+        family_names,
+        index=2,  # Família Hierárquica e Machine Learning (HRP) por padrão
+        key=f"alloc_fam_{port_name}",
+    )
+    family_algos = _ALLOC_FAMILIES[sel_family]
+    sel_algo = r1_algo.selectbox(
+        "Algoritmo em destaque",
+        family_algos,
+        index=0,
+        key=f"alloc_algo_{port_name}_{sel_family}",
+    )
+
+    r2_win, r2_link = st.columns([1.8, 1.4], vertical_alignment="bottom")
+    win_label = r2_win.segmented_control(
+        "Janela de calibração",
+        ["1A", "2A", "3A", "5A"],
+        default="2A",
+        key=f"alloc_win_{port_name}",
+    ) or "2A"
+    years = int(win_label[0])
+    is_hier = sel_family == "Família Hierárquica e Machine Learning"
+    hrp_linkage = r2_link.selectbox(
+        "Linkage (HRP / HERC / NCO)",
+        ["single", "ward", "average", "complete"],
+        index=0,
+        disabled=not is_hier,
+        key=f"alloc_link_{port_name}",
+        help="Critério de agrupamento hierárquico ('single' é o padrão do HRP; 'ward' costuma produzir clusters equilibrados).",
+    )
+
+    calib_start = (today() - timedelta(days=years * 365)).strftime("%Y-%m-%d")
+    calib_end = (today() + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    try:
+        with st.spinner("Calculando alocações…"):
+            px = _cached_close_prices(open_tickers, calib_start, calib_end)
+    except PRICE_FETCH_ERRORS as e:
+        st.warning(f"Não foi possível baixar histórico para otimização: {e}")
+        return
+
+    avail = [t for t in open_tickers if t in px.columns and not px[t].dropna().empty]
+    missing = [t for t in open_tickers if t not in avail]
+    if missing:
+        st.warning(f"Sem histórico para otimização, ignorados: {', '.join(missing)}")
+    if len(avail) < 2:
+        st.info("São necessários pelo menos 2 ativos com histórico válido para calcular alocações.")
+        return
+
+    rets = px[avail].pct_change(fill_method=None).dropna()
+    if len(rets) < 20:
+        st.warning(f"Histórico em comum insuficiente ({len(rets)} pregões; mínimo de 20).")
+        return
+
+    # Current weights based on latest market value (fallback to cost basis)
+    cur_values = {
+        t: (net_shares[t] * latest_prices[t] if t in latest_prices else cost_basis[t])
+        for t in avail
+    }
+    total_val = sum(cur_values.values())
+    cur_weights = pd.Series(
+        {t: (cur_values[t] / total_val if total_val > 0 else 1.0 / len(avail)) for t in avail},
+        name="Carteira Atual",
+    )
+    prior_tuple = tuple(sorted((t, round(float(cur_weights[t]), 6)) for t in avail))
+
+    alloc_res = _cached_allocations(rets, float(rfr_rate), hrp_linkage, prior_tuple)
+    weights_df: pd.DataFrame = alloc_res["weights"]
+    hrp_order: list[str] = alloc_res["hrp_order"]
+
+    all_weights = pd.concat([cur_weights, weights_df], axis=1)
+    st.caption(
+        f"{_ALLOC_DESCRIPTIONS[sel_algo]}  \n"
+        f"*Calibração: {rets.index[0]:%d/%m/%Y} → {rets.index[-1]:%d/%m/%Y} ({len(rets)} pregões em comum).*"
+    )
+
+    # ── 1. Grouped bar chart: Current vs. Selected Algorithm ────────────────
+    sorted_t = weights_df[sel_algo].sort_values(ascending=False).index.tolist()
+    fig_cmp = go.Figure()
+    fig_cmp.add_trace(go.Bar(
+        x=sorted_t,
+        y=(cur_weights[sorted_t] * 100).round(2),
+        name="Carteira Atual",
+        marker_color=_CLR_MUTED,
+        text=[f"{v:.1f}%" for v in cur_weights[sorted_t] * 100],
+        textposition="outside",
+    ))
+    fig_cmp.add_trace(go.Bar(
+        x=sorted_t,
+        y=(weights_df.loc[sorted_t, sel_algo] * 100).round(2),
+        name=sel_algo,
+        marker_color="#60a5fa",
+        text=[f"{v:.1f}%" for v in weights_df.loc[sorted_t, sel_algo] * 100],
+        textposition="outside",
+    ))
+    fig_cmp.update_layout(
+        title=f"Pesos: Carteira Atual vs. {sel_algo}",
+        barmode="group",
+        yaxis_title="Peso (%)",
+        yaxis_ticksuffix="%",
+        height=360,
+        margin={"t": 50, "b": 40},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
+    )
+    st.plotly_chart(fig_cmp, width="stretch", key=f"alloc_cmp_chart_{port_name}")
+
+    # ── 2. Rebalancing table for the selected algorithm ─────────────────────
+    rebal_rows = []
+    for t in sorted_t:
+        w_cur = float(cur_weights[t]) * 100
+        w_tgt = float(weights_df.loc[t, sel_algo]) * 100
+        v_cur = cur_values[t]
+        v_tgt = total_val * float(weights_df.loc[t, sel_algo])
+        diff_v = v_tgt - v_cur
+        last_p = latest_prices.get(t) or float(px[t].dropna().iloc[-1])
+        rebal_rows.append({
+            "Ticker":                   t,
+            "Peso Atual (%)":           w_cur,
+            f"Peso {sel_algo} (%)":     w_tgt,
+            "Diferença (pp)":           w_tgt - w_cur,
+            f"Valor Atual ({cur_sym})": v_cur,
+            f"Valor Alvo ({cur_sym})":  v_tgt,
+            f"Ajuste ({cur_sym})":      diff_v,
+            "Qtd. Alvo":                v_tgt / last_p if last_p > 0 else np.nan,
+        })
+
+    def _color_delta(val):
+        if isinstance(val, (int, float)) and not np.isnan(val):
+            if abs(val) < 0.05:
+                return f"color: {_CLR_MUTED}"
+            color = _CLR_POS if val > 0 else _CLR_NEG
+            return f"color: {color}; font-weight: bold"
+        return ""
+
+    rebal_df = pd.DataFrame(rebal_rows)
+    st.dataframe(
+        rebal_df.style
+            .map(_color_delta, subset=["Diferença (pp)", f"Ajuste ({cur_sym})"])
+            .format({
+                "Peso Atual (%)":           "{:.1f}%",
+                "Diferença (pp)":           "{:+.1f}",
+                f"Valor Atual ({cur_sym})": "{:,.2f}",
+                f"Valor Alvo ({cur_sym})":  "{:,.2f}",
+                f"Ajuste ({cur_sym})":      "{:+,.2f}",
+                "Qtd. Alvo":                "{:,.4g}",
+            }, na_rep="N/A"),
+        column_config={
+            f"Peso {sel_algo} (%)": st.column_config.ProgressColumn(
+                f"Peso {sel_algo} (%)",
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f%%",
+            ),
+        },
+        width="stretch",
+        hide_index=True,
+    )
+
+    # One-click button to clone this portfolio with the suggested weights
+    short_algo = _ALGO_SHORT_NAMES.get(sel_algo, sel_algo)
+    btn_l, btn_r = st.columns([2.5, 1.5], vertical_alignment="center")
+    suggested_name = f"{port_name} ({short_algo})"
+    btn_l.caption(
+        f"Capital de referência: **{cur_sym}{total_val:,.2f}** (a preços de fechamento). "
+        "Crie uma carteira paralela com esses pesos para comparar na aba **📊 Análise** e no **🔮 Simulador Futuro**."
+    )
+    if btn_r.button(
+        f"📋 Criar carteira '{suggested_name}'",
+        key=f"clone_alloc_{port_name}_{short_algo}",
+        width="stretch",
+    ):
+        target_name = suggested_name
+        suffix = 2
+        while target_name in st.session_state.portfolios:
+            target_name = f"{suggested_name} #{suffix}"
+            suffix += 1
+        today_str = today().strftime("%Y-%m-%d")
+        new_txns = []
+        for t in sorted_t:
+            w_t = float(weights_df.loc[t, sel_algo])
+            if w_t <= 1e-6:
+                continue
+            alloc_val = total_val * w_t
+            last_p = latest_prices.get(t) or float(px[t].dropna().iloc[-1])
+            if last_p <= 0:
+                continue
+            new_txns.append({
+                "type":   "buy",
+                "ticker": t,
+                "date":   today_str,
+                "shares": alloc_val / last_p,
+                "price":  round(last_p, 4),
+                "total":  round(alloc_val, 2),
+            })
+        st.session_state.portfolios[target_name] = new_txns
+        st.session_state["_pending_toast"] = f"Carteira '{target_name}' criada com pesos de {sel_algo}."
+        st.rerun(scope="app")
+
+    # ── 3. Full comparison across all allocation algorithms ─────────────────
+    with st.expander("📊 Comparar todos os algoritmos (pesos e backtest na janela)", expanded=False):
+        st.markdown("**Pesos por algoritmo (%)**")
+        st.dataframe(
+            (all_weights * 100).round(2).style.format("{:.2f}%"),
+            width="stretch",
+        )
+
+        # Backtest metrics & cumulative return across strategies
+        strat_metrics = {}
+        fig_bt = go.Figure()
+        for col_name in all_weights.columns:
+            w_vec = all_weights[col_name]
+            strat_ret = (rets * w_vec).sum(axis=1)
+            strat_cum = cumulative_returns(strat_ret) * 100
+            n_eff = float(1.0 / np.sum(np.square(w_vec.values)))
+            strat_metrics[col_name] = {
+                "Família":             _ALGO_TO_FAMILY.get(col_name, "Referência"),
+                "CAGR (%)":            round(annualised_return(strat_ret) * 100, 2),
+                "Volatilidade (%)":    round(annualised_volatility(strat_ret) * 100, 2),
+                "Sharpe":              round(sharpe_ratio(strat_ret, rfr_rate), 3),
+                "Max Drawdown (%)":    round(max_drawdown(strat_ret) * 100, 2),
+                "CVaR 95% (%)":        round(cvar(strat_ret, 0.95) * 100, 2),
+                "N Efetivo (1/Σw²)":   round(n_eff, 2),
+            }
+            line_style = (
+                {"width": 2.4, "dash": "dash", "color": "#fafafa"}
+                if col_name == "Carteira Atual"
+                else ({"width": 2.6, "color": "#60a5fa"} if col_name == sel_algo else {"width": 1.3})
+            )
+            fig_bt.add_trace(go.Scatter(
+                x=strat_cum.index,
+                y=strat_cum.round(2),
+                mode="lines",
+                name=col_name,
+                line=line_style,
+            ))
+
+        st.markdown("**Métricas na janela de calibração (pesos estáticos)**")
+        st.dataframe(pd.DataFrame(strat_metrics).T, width="stretch")
+
+        fig_bt.add_hline(y=0, line={"color": _CLR_REF, "dash": "dash", "width": 0.8})
+        fig_bt.update_layout(
+            title=f"Retorno Acumulado Comparado ({rets.index[0]:%d/%m/%Y} → {rets.index[-1]:%d/%m/%Y})",
+            xaxis_title="Data",
+            yaxis_title="Retorno Acumulado (%)",
+            yaxis_ticksuffix="%",
+            hovermode="x unified",
+            height=380,
+            legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
+        )
+        st.plotly_chart(fig_bt, width="stretch", key=f"alloc_bt_chart_{port_name}")
+
+    # ── 4. HRP Quasi-diagonalised correlation matrix ────────────────────────
+    with st.expander("🌲 Estrutura de Clusters do HRP (Correlação Quasi-diagonalizada)", expanded=False):
+        st.caption(
+            "O HRP reordena os ativos colocando os mais correlacionados lado a lado "
+            "(blocos ao longo da diagonal) antes de dividir o risco recursivamente."
+        )
+        corr_hrp = rets[hrp_order].corr().fillna(0.0)
+        z_hrp = corr_hrp.values
+        txt_hrp = [[f"{v:.2f}" for v in row] for row in z_hrp]
+        fig_hrp = go.Figure(go.Heatmap(
+            z=z_hrp,
+            x=hrp_order,
+            y=hrp_order,
+            zmin=-1, zmax=1, zmid=0,
+            colorscale="RdYlGn",
+            text=txt_hrp,
+            texttemplate="%{text}",
+            textfont={"size": 11},
+            colorbar={"title": "Correlação"},
+            hovertemplate="%{y} × %{x}: %{z:.2f}<extra></extra>",
+        ))
+        fig_hrp.update_layout(
+            title=f"Ordem HRP ({hrp_linkage}): {' → '.join(hrp_order)}",
+            xaxis={"side": "bottom"},
+            yaxis={"autorange": "reversed"},
+            height=max(300, 50 * len(hrp_order) + 100),
+            margin={"l": 60, "r": 60, "t": 60, "b": 60},
+        )
+        st.plotly_chart(fig_hrp, width="stretch", key=f"alloc_hrp_chart_{port_name}")
+
+
 # ---------------------------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------------------------
@@ -653,11 +1076,11 @@ with tab_builder:
                     net_shares_by_ticker = summary["net_shares"]
                     avg_price_by_ticker  = summary["avg_cost"]
                     total_portfolio      = sum(totals_by_ticker.values())
+                    latest_prices: dict[str, float] = {}
 
                     if totals_by_ticker:
                         # Fetch latest close price for open tickers (cached)
                         open_tickers = tuple(sorted(totals_by_ticker.keys()))
-                        latest_prices: dict[str, float] = {}
                         _price_start = (today() - timedelta(days=7)).strftime("%Y-%m-%d")
                         _price_end   = (today() + timedelta(days=1)).strftime("%Y-%m-%d")
                         try:
@@ -735,7 +1158,7 @@ with tab_builder:
                                 paper_bgcolor="rgba(0,0,0,0)",
                                 plot_bgcolor="rgba(0,0,0,0)",
                             )
-                            st.plotly_chart(fig_pie, width="stretch")
+                            st.plotly_chart(fig_pie, width="stretch", key=f"builder_pie_{port_name}")
                     else:
                         st.info("Todas as posições estão encerradas (saldo aberto = 0).")
 
@@ -763,6 +1186,17 @@ with tab_builder:
                             "Retorno Realizado",
                             f"{realized_pct:+.2f}%",
                             delta=f"{pnl_sign}{cur_sym}{realized_pnl:,.2f}" if cost_basis_sold > 0 else None,
+                        )
+
+                    if totals_by_ticker:
+                        st.divider()
+                        _allocation_optimizer_section(
+                            port_name,
+                            net_shares_by_ticker,
+                            totals_by_ticker,
+                            latest_prices,
+                            cur_sym,
+                            rfr,
                         )
 
                     st.divider()
@@ -883,7 +1317,7 @@ with tab_builder:
                             margin={"t": 20},
                             legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
                         )
-                        st.plotly_chart(fig_evo, width="stretch")
+                        st.plotly_chart(fig_evo, width="stretch", key=f"builder_evo_{port_name}")
 
                         # ── % variation of portfolio vs. cost basis ──────────
                         st.markdown("#### Retorno da Carteira (%) — Mercado vs. Custo Base")
@@ -918,7 +1352,7 @@ with tab_builder:
                                 height=300,
                                 margin={"t": 20},
                             )
-                            st.plotly_chart(fig_pct, width="stretch")
+                            st.plotly_chart(fig_pct, width="stretch", key=f"builder_pct_{port_name}")
 
                             pmin = pct_return.min()
                             pmax = pct_return.max()
@@ -1422,6 +1856,116 @@ def _hill_estimator_section(daily_ret_all: dict[str, pd.Series]):
     )
 
 
+def _rolling_vol_contribution(
+    prices: pd.DataFrame,
+    weights: dict[str, float],
+    window: int,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Euler decomposition of rolling annualised portfolio volatility (% a.a.).
+
+    For each asset i: RC_i(t) = w_i * Cov_t(r_i, r_p) / sigma_p(t) * sqrt(252) * 100.
+    The sum across assets at each date equals the portfolio's rolling annualised volatility.
+    """
+    tickers = list(weights.keys())
+    w = pd.Series(weights, dtype=float)
+    w = w / w.sum()
+    daily_returns = prices[tickers].pct_change(fill_method=None).dropna()
+    if len(daily_returns) < window:
+        return pd.DataFrame(columns=tickers), pd.Series(dtype=float)
+
+    port_ret = (daily_returns * w).sum(axis=1)
+    port_vol = port_ret.rolling(window).std()
+    safe_vol = port_vol.replace(0.0, np.nan)
+
+    ann_factor = np.sqrt(252) * 100
+    contrib = pd.DataFrame(index=daily_returns.index, columns=tickers, dtype=float)
+    for t in tickers:
+        cov_ip = daily_returns[t].rolling(window).cov(port_ret)
+        contrib[t] = (w[t] * cov_ip / safe_vol) * ann_factor
+
+    contrib = contrib.dropna(how="all")
+    port_vol_ann = (port_vol * ann_factor).reindex(contrib.index)
+    order = contrib.mean().sort_values(ascending=False).index.tolist()
+    return contrib[order], port_vol_ann
+
+
+@st.fragment
+def _vol_contribution_section(
+    prices: pd.DataFrame,
+    weights_all: dict[str, dict[str, float]],
+    roll_window: int,
+):
+    """Stacked area chart of each asset's rolling contribution to portfolio volatility."""
+    st.subheader("🧩 Contribuição por Ativo para a Volatilidade Móvel")
+    st.caption(
+        f"Decomposição de Euler da volatilidade móvel (janela de {roll_window} pregões), "
+        "considerando peso e correlação de cada ativo com a carteira. "
+        "A soma das camadas equivale à volatilidade anualizada total do portfólio; "
+        "valores negativos indicam efeito de diversificação/hedge."
+    )
+
+    port_names = list(weights_all.keys())
+    c_port, c_mode = st.columns([2, 2])
+    if len(port_names) > 1:
+        sel_port = c_port.segmented_control(
+            "Carteira", port_names, default=port_names[0], key="vol_contrib_port",
+        ) or port_names[0]
+    else:
+        sel_port = port_names[0]
+
+    view_mode = c_mode.segmented_control(
+        "Exibição",
+        ["Contribuição (% a.a.)", "Participação (% do risco)"],
+        default="Contribuição (% a.a.)",
+        key="vol_contrib_mode",
+    ) or "Contribuição (% a.a.)"
+
+    contrib, port_vol_ann = _rolling_vol_contribution(prices, weights_all[sel_port], roll_window)
+    if contrib.empty:
+        st.info(f"{sel_port}: histórico insuficiente para a janela de {roll_window} pregões.")
+        return
+
+    is_pct_share = view_mode == "Participação (% do risco)"
+    plot_df = (
+        contrib.div(port_vol_ann.replace(0.0, np.nan), axis=0) * 100
+        if is_pct_share
+        else contrib
+    )
+
+    fig_vc = go.Figure()
+    for ticker in plot_df.columns:
+        fig_vc.add_trace(go.Scatter(
+            x=plot_df.index,
+            y=plot_df[ticker].round(2),
+            mode="lines",
+            name=ticker,
+            stackgroup="one",
+            line={"width": 0.8},
+            hovertemplate="%{y:.2f}%" if is_pct_share else "%{y:.2f} pp",
+        ))
+
+    if not is_pct_share:
+        fig_vc.add_trace(go.Scatter(
+            x=port_vol_ann.index,
+            y=port_vol_ann.round(2),
+            mode="lines",
+            name="Vol. Total do Portfólio",
+            line={"color": "#fafafa", "width": 1.6, "dash": "dot"},
+            hovertemplate="%{y:.2f}%",
+        ))
+
+    fig_vc.update_layout(
+        title=f"{sel_port} — {view_mode} ({roll_window} pregões)",
+        xaxis_title="Data",
+        yaxis_title="Participação no Risco (%)" if is_pct_share else "Contribuição para a Volatilidade (% a.a.)",
+        yaxis_ticksuffix="%",
+        hovermode="x unified",
+        height=440,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
+    )
+    st.plotly_chart(fig_vc, width="stretch")
+
+
 def _render_analysis():
     if not st.session_state.get("run_analysis"):
         st.info("Configure suas carteiras em **🗂️ Montar Carteiras** e execute a análise.")
@@ -1472,6 +2016,7 @@ def _render_analysis():
     metrics       = {}
     cum_ret_all   = {}
     daily_ret_all = {}
+    weights_all   = {}
 
     for name, purchases in portfolios.items():
         weights = _portfolio_weights(purchases)
@@ -1492,6 +2037,7 @@ def _render_analysis():
         cum = cumulative_returns(ret)
         cum_ret_all[name]   = cum
         daily_ret_all[name] = ret
+        weights_all[name]   = weights
 
         beta  = portfolio_beta(ret, benchmark_returns)
         alpha = portfolio_alpha(ret, benchmark_returns, beta, rfr)
@@ -1625,21 +2171,35 @@ def _render_analysis():
         st.subheader("📉 Volatilidade Anualizada Móvel")
         fig_vol = go.Figure()
         for name, daily_ret in daily_ret_all.items():
-            roll_vol = daily_ret.rolling(roll_window).std() * np.sqrt(252) * 100
-            fig_vol.add_trace(go.Scatter(x=roll_vol.index, y=roll_vol.round(2), mode="lines", name=name))
-        bm_roll_vol = benchmark_returns.rolling(roll_window).std() * np.sqrt(252) * 100
+            roll_vol = (daily_ret.rolling(roll_window).std() * np.sqrt(252) * 100).dropna()
+            fig_vol.add_trace(go.Scatter(
+                x=roll_vol.index,
+                y=roll_vol.round(2),
+                mode="lines",
+                name=name,
+                hovertemplate="%{y:.2f}%",
+            ))
+        bm_roll_vol = (benchmark_returns.rolling(roll_window).std() * np.sqrt(252) * 100).dropna()
         fig_vol.add_trace(go.Scatter(
-            x=bm_roll_vol.index, y=bm_roll_vol.round(2),
-            mode="lines", name=benchmark,
-            line={"color": _CLR_MUTED, "dash": "dash"},
+            x=bm_roll_vol.index,
+            y=bm_roll_vol.round(2),
+            mode="lines",
+            name=benchmark,
+            line={"color": _CLR_MUTED, "dash": "dash", "width": 1.5},
+            hovertemplate="%{y:.2f}%",
         ))
         fig_vol.update_layout(
             title=f"Volatilidade Anualizada Móvel (janela de {roll_window} pregões)",
             xaxis_title="Data",
             yaxis_title="Volatilidade Anualizada (%)",
+            yaxis_ticksuffix="%",
+            yaxis_rangemode="tozero",
             hovermode="x unified",
         )
         st.plotly_chart(fig_vol, width="stretch")
+
+        # Rolling volatility contribution by asset (stacked area chart)
+        _vol_contribution_section(prices, weights_all, roll_window)
 
     # =======================================================================
     # SUB-TAB 2 — Drawdown & Mensal

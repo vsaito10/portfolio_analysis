@@ -5,6 +5,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from scipy import sparse
+from scipy.cluster.hierarchy import fcluster, leaves_list, linkage, to_tree
+from scipy.optimize import linprog, minimize
+from scipy.spatial.distance import squareform
+from scipy.stats import chi2
 
 
 def get_ohlc_data(ticker: str, start: str, end: str) -> pd.DataFrame:
@@ -743,4 +748,636 @@ def forward_summary(value_paths: np.ndarray, invested: np.ndarray, confidence: f
         "cvar": float(-pnl[pnl <= q].mean()),
         "median_max_drawdown": float(np.median(path_mdd)),
         "p95_max_drawdown": float(np.percentile(path_mdd, 5)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Portfolio allocation / optimisation algorithms
+# ---------------------------------------------------------------------------
+def _cluster_variance(cov: pd.DataFrame, items: list[str]) -> float:
+    """Inverse-variance portfolio variance for a subset of assets (HRP helper)."""
+    cov_sub = cov.loc[items, items].values
+    diag = np.clip(np.diag(cov_sub), 1e-12, None)
+    ivp = 1.0 / diag
+    ivp = ivp / ivp.sum()
+    return float(ivp @ cov_sub @ ivp)
+
+
+def _correlation_distance_and_linkage(
+    clean: pd.DataFrame,
+    linkage_method: str = "single",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (distance_matrix, linkage_matrix) from daily asset returns."""
+    corr = clean.corr().fillna(0.0).clip(-1.0, 1.0)
+    np.fill_diagonal(corr.values, 1.0)
+    dist = np.sqrt(np.clip(0.5 * (1.0 - corr.values), 0.0, 1.0))
+    dist = 0.5 * (dist + dist.T)
+    np.fill_diagonal(dist, 0.0)
+    condensed = squareform(dist, checks=False)
+    link = linkage(condensed, method=linkage_method)
+    return dist, link
+
+
+def _silhouette_score(dist: np.ndarray, labels: np.ndarray) -> float:
+    """Mean silhouette score on a precomputed distance matrix (pure NumPy)."""
+    n = len(labels)
+    unique = np.unique(labels)
+    if len(unique) < 2 or len(unique) >= n:
+        return -1.0
+    scores = np.zeros(n, dtype=float)
+    for i in range(n):
+        same = (labels == labels[i])
+        same[i] = False
+        a = float(dist[i, same].mean()) if same.any() else 0.0
+        b = min(float(dist[i, labels == c].mean()) for c in unique if c != labels[i])
+        denom = max(a, b)
+        scores[i] = (b - a) / denom if denom > 0 else 0.0
+    return float(scores.mean())
+
+
+def _optimal_cluster_labels(dist: np.ndarray, link: np.ndarray, max_k: int = 6) -> np.ndarray:
+    """Select cluster assignments maximising silhouette score (for N >= 4)."""
+    n = dist.shape[0]
+    if n <= 2:
+        return np.arange(1, n + 1)
+    if n == 3:
+        return fcluster(link, t=2, criterion="maxclust")
+    upper = min(n - 1, max_k)
+    best_k, best_score = 2, -2.0
+    best_labels = fcluster(link, t=2, criterion="maxclust")
+    for k in range(2, upper + 1):
+        lbl = fcluster(link, t=k, criterion="maxclust")
+        if len(np.unique(lbl)) < 2:
+            continue
+        score = _silhouette_score(dist, lbl)
+        if score > best_score:
+            best_score, best_k, best_labels = score, k, lbl
+    return best_labels
+
+
+def _min_var_from_cov(cov: np.ndarray) -> np.ndarray:
+    """Long-only minimum-variance weights for a given covariance matrix."""
+    n = cov.shape[0]
+    if n == 1:
+        return np.array([1.0])
+    cov_reg = cov + 1e-10 * np.eye(n)
+    w0 = np.full(n, 1.0 / n)
+    res = minimize(
+        lambda w: float(w @ cov_reg @ w),
+        w0,
+        jac=lambda w: 2.0 * (cov_reg @ w),
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
+    )
+    if not res.success:
+        diag = np.clip(np.diag(cov_reg), 1e-12, None)
+        inv = 1.0 / diag
+        return inv / inv.sum()
+    w = np.clip(res.x, 0.0, None)
+    s = float(w.sum())
+    return (w / s) if s > 0 else w0
+
+
+def hrp_weights(
+    returns: pd.DataFrame,
+    linkage_method: str = "single",
+) -> tuple[pd.Series, list[str], np.ndarray]:
+    """Hierarchical Risk Parity (Marcos López de Prado, 2016).
+
+    Steps:
+      1. Tree clustering on correlation distance d_ij = sqrt(0.5 * (1 - rho_ij)).
+      2. Quasi-diagonalisation via hierarchical leaf ordering.
+      3. Recursive bisection allocating inversely to cluster variance.
+
+    Returns (weights, sorted_tickers, linkage_matrix).
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n == 0:
+        raise ValueError("returns must contain at least one asset")
+    if n == 1:
+        return pd.Series([1.0], index=tickers), tickers, np.empty((0, 4))
+    if len(clean) < 10:
+        raise ValueError("Need at least 10 overlapping observations to compute HRP")
+
+    _dist, link = _correlation_distance_and_linkage(clean, linkage_method=linkage_method)
+    order_idx = leaves_list(link)
+    sorted_tickers = [tickers[i] for i in order_idx]
+
+    cov = clean.cov()
+    w = pd.Series(1.0, index=sorted_tickers, dtype=float)
+    clusters: list[list[str]] = [sorted_tickers]
+
+    while clusters:
+        next_clusters: list[list[str]] = []
+        for cluster in clusters:
+            if len(cluster) <= 1:
+                continue
+            mid = len(cluster) // 2
+            left, right = cluster[:mid], cluster[mid:]
+            v_left = _cluster_variance(cov, left)
+            v_right = _cluster_variance(cov, right)
+            denom = v_left + v_right
+            alpha = (1.0 - v_left / denom) if denom > 0 else 0.5
+            w.loc[left] *= alpha
+            w.loc[right] *= (1.0 - alpha)
+            if len(left) > 1:
+                next_clusters.append(left)
+            if len(right) > 1:
+                next_clusters.append(right)
+        clusters = next_clusters
+
+    w = w / w.sum()
+    return w.reindex(tickers), sorted_tickers, link
+
+
+def herc_weights(
+    returns: pd.DataFrame,
+    linkage_method: str = "ward",
+) -> pd.Series:
+    """Hierarchical Equal Risk Contribution (Thomas Raffinot, 2018).
+
+    Splits top-down along the actual dendrogram branches down to optimal clusters,
+    allocating across branches inversely to cluster variance, then applies naive
+    inverse-variance risk parity inside each cluster.
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+    if len(clean) < 10:
+        return inverse_variance_weights(clean)
+
+    dist, link = _correlation_distance_and_linkage(clean, linkage_method=linkage_method)
+    labels = _optimal_cluster_labels(dist, link)
+    cov = clean.cov()
+    diag_var = np.clip(np.diag(cov.values), 1e-12, None)
+
+    w = np.ones(n, dtype=float)
+    root = to_tree(link)
+
+    def _recurse(node, weight_budget: float):
+        leaves = node.pre_order()
+        leaf_clusters = {int(labels[idx]) for idx in leaves}
+        # Stop at a single cluster or singleton leaf: apply Naive Risk Parity (IVP) inside
+        if len(leaf_clusters) <= 1 or node.is_leaf():
+            inv_v = 1.0 / diag_var[leaves]
+            inv_v = inv_v / inv_v.sum()
+            for idx, wi in zip(leaves, inv_v):
+                w[idx] = weight_budget * wi
+            return
+
+        left_leaves = node.left.pre_order()
+        right_leaves = node.right.pre_order()
+        v_left = _cluster_variance(cov, [tickers[i] for i in left_leaves])
+        v_right = _cluster_variance(cov, [tickers[i] for i in right_leaves])
+        denom = v_left + v_right
+        alpha = (1.0 - v_left / denom) if denom > 0 else 0.5
+        _recurse(node.left, weight_budget * alpha)
+        _recurse(node.right, weight_budget * (1.0 - alpha))
+
+    _recurse(root, 1.0)
+    w = np.clip(w, 0.0, None)
+    return pd.Series(w / w.sum(), index=tickers)
+
+
+def nco_weights(
+    returns: pd.DataFrame,
+    linkage_method: str = "ward",
+) -> pd.Series:
+    """Nested Clustered Optimization (Marcos López de Prado, 2019).
+
+    1. Cluster assets using hierarchical correlation clustering.
+    2. Compute minimum-variance weights within each cluster (intra-cluster).
+    3. Compute minimum-variance weights across the reduced cluster covariance matrix.
+    4. Multiply intra-cluster by inter-cluster weights.
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 2:
+        return min_variance_weights(clean)
+    if len(clean) < 10:
+        return inverse_variance_weights(clean)
+
+    dist, link = _correlation_distance_and_linkage(clean, linkage_method=linkage_method)
+    labels = _optimal_cluster_labels(dist, link)
+    unique_clusters = sorted(np.unique(labels))
+    k = len(unique_clusters)
+    if k <= 1 or k >= n:
+        return min_variance_weights(clean)
+
+    cov_full = clean.cov().values * 252
+    w_intra = np.zeros((n, k), dtype=float)
+    for col_idx, cl_id in enumerate(unique_clusters):
+        members = np.where(labels == cl_id)[0]
+        cov_sub = cov_full[np.ix_(members, members)]
+        w_intra[members, col_idx] = _min_var_from_cov(cov_sub)
+
+    cov_reduced = w_intra.T @ cov_full @ w_intra
+    w_inter = _min_var_from_cov(cov_reduced)
+    w = np.clip(w_intra @ w_inter, 0.0, None)
+    s = float(w.sum())
+    return pd.Series((w / s) if s > 0 else np.full(n, 1.0 / n), index=tickers)
+
+
+def inverse_volatility_weights(returns: pd.DataFrame) -> pd.Series:
+    """Inverse-volatility allocation: w_i proportional to 1 / sigma_i."""
+    clean = returns.dropna()
+    vol = clean.std().clip(lower=1e-12)
+    inv = 1.0 / vol
+    return inv / inv.sum()
+
+
+def inverse_variance_weights(returns: pd.DataFrame) -> pd.Series:
+    """Inverse-variance portfolio (IVP): w_i proportional to 1 / sigma_i^2."""
+    clean = returns.dropna()
+    var_s = clean.var().clip(lower=1e-12)
+    inv = 1.0 / var_s
+    return inv / inv.sum()
+
+
+def min_variance_weights(returns: pd.DataFrame) -> pd.Series:
+    """Long-only Global Minimum Variance Portfolio (GMVP) weights."""
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+    cov = clean.cov().values * 252
+    return pd.Series(_min_var_from_cov(cov), index=tickers)
+
+
+def max_sharpe_weights(returns: pd.DataFrame, risk_free_rate: float = 0.0) -> pd.Series:
+    """Long-only Markowitz maximum Sharpe ratio (tangency) portfolio weights."""
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+    mu = clean.mean().values * 252
+    cov = clean.cov().values * 252 + 1e-10 * np.eye(n)
+    w0 = np.full(n, 1.0 / n)
+
+    def _neg_sharpe(w: np.ndarray) -> float:
+        vol = np.sqrt(max(float(w @ cov @ w), 1e-16))
+        return -float((w @ mu - risk_free_rate) / vol)
+
+    res = minimize(
+        _neg_sharpe,
+        w0,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
+    )
+    if not res.success:
+        return min_variance_weights(clean)
+    w = np.clip(res.x, 0.0, None)
+    return pd.Series(w / w.sum(), index=tickers)
+
+
+def black_litterman_weights(
+    returns: pd.DataFrame,
+    risk_free_rate: float = 0.0,
+    prior_weights: dict[str, float] | None = None,
+    risk_aversion: float = 2.5,
+    tau: float = 0.05,
+) -> pd.Series:
+    """Empirical Black-Litterman long-only portfolio weights.
+
+    Shrinks noisy historical sample excess returns (views Q) toward equilibrium
+    implied excess returns Pi = delta * Sigma * w_prior using uncertainty
+    Omega = diag(tau * Sigma), then solves for the long-only tangency portfolio
+    under the posterior (mu_BL, Sigma_BL).
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+
+    cov = clean.cov().values * 252 + 1e-10 * np.eye(n)
+    if prior_weights:
+        w_eq = np.array([max(float(prior_weights.get(t, 0.0)), 0.0) for t in tickers], dtype=float)
+        w_eq = (w_eq / w_eq.sum()) if w_eq.sum() > 0 else np.full(n, 1.0 / n)
+    else:
+        w_eq = np.full(n, 1.0 / n)
+
+    pi = risk_aversion * (cov @ w_eq)                       # implied equilibrium excess return
+    q = clean.mean().values * 252 - risk_free_rate          # historical excess return views
+    tau_cov = tau * cov
+    omega_diag = np.clip(np.diag(tau_cov), 1e-10, None)     # view uncertainty diagonal
+
+    tau_cov_inv = np.linalg.inv(tau_cov)
+    omega_inv = np.diag(1.0 / omega_diag)
+    m_post = np.linalg.inv(tau_cov_inv + omega_inv)
+    mu_bl = m_post @ (tau_cov_inv @ pi + omega_inv @ q)
+    cov_bl = cov + m_post + 1e-10 * np.eye(n)
+
+    w0 = np.full(n, 1.0 / n)
+
+    def _neg_bl_sharpe(w: np.ndarray) -> float:
+        vol = np.sqrt(max(float(w @ cov_bl @ w), 1e-16))
+        return -float((w @ mu_bl) / vol)
+
+    res = minimize(
+        _neg_bl_sharpe,
+        w0,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
+    )
+    if not res.success:
+        return min_variance_weights(clean)
+    w = np.clip(res.x, 0.0, None)
+    return pd.Series(w / w.sum(), index=tickers)
+
+
+def kelly_weights(returns: pd.DataFrame) -> pd.Series:
+    """Long-only multivariate Kelly Criterion (maximises expected log-growth rate).
+
+    Solves max_{w >= 0, sum(w)=1} (1/T) * sum_t log(1 + w^T r_t).
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+
+    r_mat = clean.values
+    w0 = np.full(n, 1.0 / n)
+
+    def _neg_log_growth(w: np.ndarray) -> float:
+        gross = np.clip(1.0 + r_mat @ w, 1e-8, None)
+        return -float(np.mean(np.log(gross)))
+
+    def _grad(w: np.ndarray) -> np.ndarray:
+        gross = np.clip(1.0 + r_mat @ w, 1e-8, None)
+        return -np.mean(r_mat / gross[:, None], axis=0)
+
+    res = minimize(
+        _neg_log_growth,
+        w0,
+        jac=_grad,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
+    )
+    if not res.success:
+        return min_variance_weights(clean)
+    w = np.clip(res.x, 0.0, None)
+    return pd.Series(w / w.sum(), index=tickers)
+
+
+def risk_parity_weights(returns: pd.DataFrame) -> pd.Series:
+    """Equal Risk Contribution (ERC / Risk Parity) via Spinu's convex formulation."""
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+    cov = clean.cov().values * 252 + 1e-10 * np.eye(n)
+    inv_vol = 1.0 / np.sqrt(np.clip(np.diag(cov), 1e-12, None))
+    x0 = inv_vol / inv_vol.sum()
+
+    def _obj(x: np.ndarray) -> float:
+        return 0.5 * float(x @ cov @ x) - float(np.sum(np.log(x)) / n)
+
+    def _grad(x: np.ndarray) -> np.ndarray:
+        return (cov @ x) - (1.0 / (n * x))
+
+    res = minimize(
+        _obj,
+        x0,
+        jac=_grad,
+        method="L-BFGS-B",
+        bounds=[(1e-8, None)] * n,
+    )
+    if not res.success:
+        return inverse_volatility_weights(clean)
+    w = np.clip(res.x, 0.0, None)
+    return pd.Series(w / w.sum(), index=tickers)
+
+
+def mean_cvar_weights(
+    returns: pd.DataFrame,
+    confidence: float = 0.95,
+) -> pd.Series:
+    """Long-only Mean-CVaR optimisation (Rockafellar & Uryasev, 2000).
+
+    Minimises daily Conditional Value-at-Risk at `confidence` via exact linear
+    programming (HiGHS) subject to expected return >= equal-weight mean return.
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+    r_mat = clean.values
+    t_obs = r_mat.shape[0]
+    if t_obs < 20:
+        return min_variance_weights(clean)
+
+    alpha_tail = max(1.0 - confidence, 1e-4)
+    # Variables: [w_0..w_{n-1}, zeta, u_0..u_{T-1}]
+    n_vars = n + 1 + t_obs
+    c = np.zeros(n_vars, dtype=float)
+    c[n] = 1.0
+    c[n + 1:] = 1.0 / (alpha_tail * t_obs)
+
+    # CVaR constraints: -R @ w - zeta - I @ u <= 0
+    a_cvar = sparse.hstack([
+        sparse.csc_matrix(-r_mat),
+        sparse.csc_matrix(-np.ones((t_obs, 1))),
+        -sparse.eye(t_obs, format="csc"),
+    ], format="csc")
+
+    # Mean-return floor: -mu^T w <= -mu_ew (always feasible since 1/N attains it)
+    mu = r_mat.mean(axis=0)
+    mu_target = float(mu.mean())
+    row_ret = sparse.hstack([
+        sparse.csc_matrix(-mu.reshape(1, -1)),
+        sparse.csc_matrix((1, 1 + t_obs)),
+    ], format="csc")
+
+    a_ub = sparse.vstack([a_cvar, row_ret], format="csc")
+    b_ub = np.zeros(t_obs + 1, dtype=float)
+    b_ub[-1] = -mu_target
+
+    a_eq = sparse.hstack([
+        sparse.csc_matrix(np.ones((1, n))),
+        sparse.csc_matrix((1, 1 + t_obs)),
+    ], format="csc")
+    b_eq = np.array([1.0], dtype=float)
+
+    bounds = [(0.0, 1.0)] * n + [(None, None)] + [(0.0, None)] * t_obs
+    res = linprog(c, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    if not res.success:
+        # Fallback to pure Min-CVaR without return floor
+        res = linprog(c, A_ub=a_cvar, b_ub=np.zeros(t_obs), A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    if not res.success or res.x is None:
+        return min_variance_weights(clean)
+
+    w = np.clip(res.x[:n], 0.0, None)
+    s = float(w.sum())
+    return pd.Series((w / s) if s > 0 else np.full(n, 1.0 / n), index=tickers)
+
+
+def robust_optimization_weights(
+    returns: pd.DataFrame,
+    risk_aversion: float = 2.5,
+    uncertainty_conf: float = 0.90,
+    cov_shrinkage: float = 0.20,
+) -> pd.Series:
+    """Worst-case Mean-Variance Robust Optimization with ellipsoidal uncertainty.
+
+    Combines diagonal covariance shrinkage with an ellipsoidal uncertainty set
+    around sample expected returns:
+      max_{w >= 0, sum(w)=1}  w^T mu - kappa * sqrt(w^T Sigma_rob w) - (lambda/2) w^T Sigma_rob w
+    where kappa = sqrt(chi2_{N, conf} / T_years).
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+
+    t_obs = len(clean)
+    t_years = max(t_obs / 252.0, 1.0 / 12.0)
+    mu = clean.mean().values * 252
+    cov_raw = clean.cov().values * 252
+    cov_diag = np.diag(np.diag(cov_raw))
+    cov_rob = (1.0 - cov_shrinkage) * cov_raw + cov_shrinkage * cov_diag + 1e-10 * np.eye(n)
+
+    kappa = float(np.sqrt(chi2.ppf(uncertainty_conf, df=n) / t_years))
+    w0 = np.full(n, 1.0 / n)
+
+    def _neg_robust_util(w: np.ndarray) -> float:
+        var_w = max(float(w @ cov_rob @ w), 1e-16)
+        vol_w = np.sqrt(var_w)
+        util = float(w @ mu) - kappa * vol_w - 0.5 * risk_aversion * var_w
+        return -util
+
+    def _grad(w: np.ndarray) -> np.ndarray:
+        cov_w = cov_rob @ w
+        var_w = max(float(w @ cov_w), 1e-16)
+        vol_w = np.sqrt(var_w)
+        return -(mu - (kappa / vol_w) * cov_w - risk_aversion * cov_w)
+
+    res = minimize(
+        _neg_robust_util,
+        w0,
+        jac=_grad,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
+    )
+    if not res.success:
+        return min_variance_weights(clean)
+    w = np.clip(res.x, 0.0, None)
+    s = float(w.sum())
+    return pd.Series((w / s) if s > 0 else w0, index=tickers)
+
+
+def resampled_efficiency_weights(
+    returns: pd.DataFrame,
+    risk_free_rate: float = 0.0,
+    n_resamples: int = 100,
+    seed: int = 42,
+) -> pd.Series:
+    """Michaud Resampled Efficiency (Richard Michaud, 1998).
+
+    Draws `n_resamples` Monte Carlo return histories of the same length T from
+    N(mu_hat, Sigma_hat), solves the long-only tangency portfolio on each
+    resample, and averages the resulting optimal weights.
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    if n <= 1:
+        return pd.Series([1.0] * n, index=tickers)
+
+    t_obs = len(clean)
+    mu_daily = clean.mean().values
+    cov_daily = clean.cov().values
+    chol = np.linalg.cholesky(cov_daily + 1e-12 * np.eye(n))
+    rng = np.random.default_rng(seed)
+
+    bounds = [(0.0, 1.0)] * n
+    cons = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}]
+    w0 = np.full(n, 1.0 / n)
+
+    acc = np.zeros(n, dtype=float)
+    valid_runs = 0
+    for _ in range(n_resamples):
+        sim_r = mu_daily + rng.standard_normal((t_obs, n)) @ chol.T
+        mu_s = sim_r.mean(axis=0) * 252
+        cov_s = np.cov(sim_r, rowvar=False) * 252 + 1e-10 * np.eye(n)
+
+        if np.all(mu_s <= risk_free_rate):
+            w_m = _min_var_from_cov(cov_s)
+        else:
+            def _neg_sr(w: np.ndarray, _mu=mu_s, _cov=cov_s) -> float:
+                vol = np.sqrt(max(float(w @ _cov @ w), 1e-16))
+                return -float((w @ _mu - risk_free_rate) / vol)
+
+            res = minimize(_neg_sr, w0, method="SLSQP", bounds=bounds, constraints=cons)
+            if res.success:
+                w_m = np.clip(res.x, 0.0, None)
+                s = float(w_m.sum())
+                w_m = (w_m / s) if s > 0 else w0
+            else:
+                w_m = _min_var_from_cov(cov_s)
+
+        acc += w_m
+        valid_runs += 1
+
+    w_avg = acc / max(valid_runs, 1)
+    w_avg = np.clip(w_avg, 0.0, None)
+    return pd.Series(w_avg / w_avg.sum(), index=tickers)
+
+
+def compute_allocation_strategies(
+    returns: pd.DataFrame,
+    risk_free_rate: float = 0.0,
+    hrp_linkage: str = "single",
+    prior_weights: dict[str, float] | None = None,
+) -> dict:
+    """Compute weights across Classic, Risk-Based, Hierarchical/ML and Tail/Robust families.
+
+    Returns dict with keys:
+      'weights'     : DataFrame (index=tickers, columns=strategy names, values sum to 1)
+      'hrp_order'   : list[str] quasi-diagonalised asset order from HRP
+      'hrp_linkage' : linkage matrix from scipy.cluster.hierarchy.linkage
+    """
+    clean = returns.dropna()
+    tickers = list(clean.columns)
+    n = len(tickers)
+    w_hrp, hrp_order, link = hrp_weights(clean, linkage_method=hrp_linkage)
+    weights_df = pd.DataFrame({
+        # Clássicos (Baseados em Retorno e Risco)
+        "Markowitz (Máximo Sharpe)":                  max_sharpe_weights(clean, risk_free_rate=risk_free_rate),
+        "Black-Litterman":                            black_litterman_weights(clean, risk_free_rate=risk_free_rate, prior_weights=prior_weights),
+        "Kelly Criterion":                            kelly_weights(clean),
+        # Baseados em Risco (Ignoram Retornos Esperados)
+        "Equal Weight (1/N)":                         pd.Series(1.0 / n, index=tickers),
+        "Global Minimum Variance (GMVP)":             min_variance_weights(clean),
+        "Inverse Volatility / Inverse Variance (IVP)": inverse_variance_weights(clean),
+        "Risk Parity / ERC":                          risk_parity_weights(clean),
+        # Família Hierárquica e Machine Learning
+        "HRP (Hierarchical Risk Parity)":             w_hrp,
+        "HERC (Hierarchical Equal Risk Contribution)": herc_weights(clean, linkage_method=hrp_linkage),
+        "NCO (Nested Clustered Optimization)":        nco_weights(clean, linkage_method=hrp_linkage),
+        # Foco em Risco de Cauda e Robustez
+        "Mean-CVaR (Conditional Value at Risk)":      mean_cvar_weights(clean, confidence=0.95),
+        "Otimização Robusta (Robust Optimization)":   robust_optimization_weights(clean),
+        "Resampled Efficiency (Michaud)":             resampled_efficiency_weights(clean, risk_free_rate=risk_free_rate),
+    }).reindex(tickers)
+    return {
+        "weights": weights_df,
+        "hrp_order": hrp_order,
+        "hrp_linkage": link,
     }
