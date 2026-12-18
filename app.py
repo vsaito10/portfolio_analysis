@@ -1,5 +1,8 @@
-import json
+import io
+import re
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -114,44 +117,223 @@ def _txn_sort_key(p: dict) -> tuple[str, int]:
     return (p["date"], 0 if p.get("type", "buy") == "buy" else 1)
 
 
-def _validate_imported_portfolios(raw: object) -> dict[str, list[dict]]:
-    """Validate and normalise a JSON portfolio payload."""
-    if not isinstance(raw, dict) or not raw:
-        raise ValueError("O arquivo JSON deve conter um objeto {nome_carteira: [transações]}.")
-    cleaned: dict[str, list[dict]] = {}
-    for name, txns in raw.items():
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("Nome de carteira inválido no arquivo.")
-        if not isinstance(txns, list):
-            raise ValueError(f"A carteira '{name}' deve conter uma lista de transações.")
-        parsed: list[dict] = []
-        for idx, item in enumerate(txns, start=1):
-            if not isinstance(item, dict):
-                raise ValueError(f"Transação #{idx} em '{name}' não é um objeto válido.")
-            ticker = str(item.get("ticker", "")).strip().upper()
-            tx_date = str(item.get("date", "")).strip()
-            tx_type = str(item.get("type", "buy")).strip().lower()
-            if not ticker or not tx_date or tx_type not in ("buy", "sell"):
-                raise ValueError(f"Transação #{idx} em '{name}' possui campos inválidos.")
-            try:
-                pd.Timestamp(tx_date)
-                shares = float(item["shares"])
-                price = float(item["price"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"Transação #{idx} em '{name}' possui valores numéricos/data inválidos.") from exc
-            if shares <= 0 or price <= 0:
-                raise ValueError(f"Transação #{idx} em '{name}' deve ter quantidade e preço positivos.")
-            total = float(item.get("total", round(shares * price, 2)))
-            parsed.append({
-                "type": tx_type,
-                "ticker": ticker,
-                "date": pd.Timestamp(tx_date).strftime("%Y-%m-%d"),
-                "shares": shares,
-                "price": price,
-                "total": round(total, 2),
+_BACKUP_COLUMNS = ["portfolio", "date", "type", "ticker", "shares", "price", "total"]
+
+_COL_ALIASES: dict[str, set[str]] = {
+    "portfolio": {"portfolio", "carteira", "nome_carteira", "nome da carteira"},
+    "date":      {"date", "data", "dt", "data_operacao", "data operacao"},
+    "type":      {"type", "tipo", "operacao", "lado", "side"},
+    "ticker":    {"ticker", "ativo", "codigo", "papel", "symbol", "acao"},
+    "shares":    {"shares", "quantidade", "qtd", "qtde", "acoes", "qty", "cotas"},
+    "price":     {"price", "preco", "valor_unitario", "preco_unitario", "valor unitario", "preco unitario"},
+    "total":     {"total", "valor_total", "valor total", "valor"},
+}
+
+_GENERIC_SHEET_NAMES = {"sheet", "sheet1", "planilha", "planilha1", "plan1", "carteira", "carteiras", "portfolios"}
+
+
+def _norm_col(name: object) -> str:
+    """Lowercase, strip accents and punctuation/currency tags from a column header."""
+    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"\([^)]*\)", "", text).strip().lower()
+    return re.sub(r"\s+", " ", text)
+
+
+def _parse_number(val: object) -> float:
+    """Parse int/float or US/BR formatted numeric string (e.g. '1.234,56' or 'R$ 35,50')."""
+    if isinstance(val, (int, float, np.number)):
+        if pd.isna(val):
+            raise ValueError("valor numérico ausente")
+        return float(val)
+    s = str(val).strip()
+    s = re.sub(r"[R$\s]", "", s)
+    if not s:
+        raise ValueError("valor numérico ausente")
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    return float(s)
+
+
+def _parse_date_str(val: object) -> str:
+    """Parse Excel dates, ISO dates (YYYY-MM-DD) or BR dates (DD/MM/YYYY) into YYYY-MM-DD."""
+    if isinstance(val, (pd.Timestamp, datetime, date)):
+        return pd.Timestamp(val).strftime("%Y-%m-%d")
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        raise ValueError("data ausente")
+    dayfirst = bool(re.match(r"^\d{1,2}/\d{1,2}/\d{2,4}$", s))
+    ts = pd.to_datetime(s, dayfirst=dayfirst)
+    if pd.isna(ts):
+        raise ValueError(f"data inválida: '{s}'")
+    return ts.strftime("%Y-%m-%d")
+
+
+def _portfolios_to_dataframe(portfolios: dict[str, list[dict]]) -> pd.DataFrame:
+    """Flatten portfolios dict into a clean tabular DataFrame for Excel/CSV export."""
+    rows: list[dict] = []
+    for port_name, txns in portfolios.items():
+        for p in sorted(txns, key=_txn_sort_key):
+            rows.append({
+                "portfolio": port_name,
+                "date":      p["date"],
+                "type":      p.get("type", "buy"),
+                "ticker":    p["ticker"],
+                "shares":    p["shares"],
+                "price":     p["price"],
+                "total":     p["total"],
             })
-        cleaned[name.strip()] = parsed
+    return pd.DataFrame(rows, columns=_BACKUP_COLUMNS)
+
+
+def _portfolios_to_excel_bytes(portfolios: dict[str, list[dict]]) -> bytes:
+    """Serialise portfolios to an .xlsx workbook in memory."""
+    df = _portfolios_to_dataframe(portfolios)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Carteiras")
+        ws = writer.sheets["Carteiras"]
+        for col_idx, col_name in enumerate(_BACKUP_COLUMNS, start=1):
+            max_len = max([len(col_name), *(len(str(v)) for v in df[col_name])], default=len(col_name))
+            ws.column_dimensions[ws.cell(row=1, column=col_idx).column_letter].width = min(max_len + 4, 28)
+    return buf.getvalue()
+
+
+def _portfolios_to_csv_bytes(portfolios: dict[str, list[dict]]) -> bytes:
+    """Serialise portfolios to UTF-8 BOM CSV bytes (opens cleanly in Excel)."""
+    df = _portfolios_to_dataframe(portfolios)
+    return df.to_csv(index=False).encode("utf-8-sig")
+
+
+def _parse_portfolio_dataframe(df: pd.DataFrame, default_portfolio: str) -> dict[str, list[dict]]:
+    """Validate and normalise a DataFrame of transactions into {portfolio: [txns]}."""
+    if df.empty:
+        return {}
+
+    col_map: dict[str, str] = {}
+    for orig_col in df.columns:
+        norm = _norm_col(orig_col)
+        for canonical, aliases in _COL_ALIASES.items():
+            if norm in aliases and canonical not in col_map:
+                col_map[canonical] = orig_col
+                break
+
+    required = ("ticker", "date", "shares", "price")
+    missing_req = [c for c in required if c not in col_map]
+    if missing_req:
+        raise ValueError(
+            f"Colunas obrigatórias ausentes: {', '.join(missing_req)}. "
+            "Esperado: ticker (ativo), date (data), shares (quantidade) e price (preço)."
+        )
+
+    cleaned: dict[str, list[dict]] = {}
+    for row_num, (_, row) in enumerate(df.iterrows(), start=2):
+        # Skip completely blank rows common at the bottom of Excel sheets
+        if all(pd.isna(row[col_map[c]]) or str(row[col_map[c]]).strip() == "" for c in required):
+            continue
+
+        port_name = default_portfolio
+        if "portfolio" in col_map and not pd.isna(row[col_map["portfolio"]]):
+            raw_port = str(row[col_map["portfolio"]]).strip()
+            if raw_port:
+                port_name = raw_port
+
+        ticker = str(row[col_map["ticker"]]).strip().upper()
+        if not ticker or ticker == "NAN":
+            raise ValueError(f"Linha {row_num}: ticker ausente.")
+
+        raw_type = "buy"
+        if "type" in col_map and not pd.isna(row[col_map["type"]]):
+            raw_type = _norm_col(row[col_map["type"]])
+        if raw_type in ("", "buy", "compra", "c", "b"):
+            tx_type = "buy"
+        elif raw_type in ("sell", "venda", "v", "s"):
+            tx_type = "sell"
+        else:
+            raise ValueError(f"Linha {row_num}: tipo inválido '{row[col_map['type']]}' (use buy/compra ou sell/venda).")
+
+        try:
+            tx_date = _parse_date_str(row[col_map["date"]])
+            shares = _parse_number(row[col_map["shares"]])
+            price = _parse_number(row[col_map["price"]])
+        except ValueError as exc:
+            raise ValueError(f"Linha {row_num} ({ticker}): {exc}.") from exc
+
+        if shares <= 0 or price <= 0:
+            raise ValueError(f"Linha {row_num} ({ticker}): quantidade e preço devem ser positivos.")
+
+        if "total" in col_map and not pd.isna(row[col_map["total"]]) and str(row[col_map["total"]]).strip() != "":
+            try:
+                total = _parse_number(row[col_map["total"]])
+            except ValueError:
+                total = shares * price
+        else:
+            total = shares * price
+
+        cleaned.setdefault(port_name, []).append({
+            "type":   tx_type,
+            "ticker": ticker,
+            "date":   tx_date,
+            "shares": shares,
+            "price":  price,
+            "total":  round(total, 2),
+        })
+
     return cleaned
+
+
+def _parse_uploaded_portfolios(file_bytes: bytes, filename: str) -> dict[str, list[dict]]:
+    """Read an uploaded .xlsx, .xls or .csv file into {portfolio_name: [transactions]}."""
+    ext = Path(filename).suffix.lower()
+    stem = Path(filename).stem.strip() or "Carteira Importada"
+
+    if ext in (".xlsx", ".xls"):
+        try:
+            sheets = pd.read_excel(io.BytesIO(file_bytes), sheet_name=None)
+        except Exception as exc:
+            raise ValueError(f"Não foi possível ler a planilha Excel: {exc}") from exc
+        if not sheets:
+            raise ValueError("A planilha Excel está vazia.")
+        combined: dict[str, list[dict]] = {}
+        for sheet_name, df_sheet in sheets.items():
+            if df_sheet.dropna(how="all").empty:
+                continue
+            default_name = (
+                stem
+                if len(sheets) == 1 and _norm_col(sheet_name) in _GENERIC_SHEET_NAMES
+                else str(sheet_name).strip() or stem
+            )
+            parsed = _parse_portfolio_dataframe(df_sheet, default_portfolio=default_name)
+            for pname, txns in parsed.items():
+                combined.setdefault(pname, []).extend(txns)
+        if not combined:
+            raise ValueError("Nenhuma transação encontrada na planilha.")
+        return combined
+
+    if ext == ".csv":
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "latin-1"):
+            try:
+                text = file_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise ValueError("Não foi possível decodificar o arquivo CSV.")
+        try:
+            df_csv = pd.read_csv(io.StringIO(text), sep=None, engine="python")
+        except Exception as exc:
+            raise ValueError(f"Não foi possível ler o arquivo CSV: {exc}") from exc
+        parsed = _parse_portfolio_dataframe(df_csv, default_portfolio=stem)
+        if not parsed:
+            raise ValueError("Nenhuma transação encontrada no arquivo CSV.")
+        return parsed
+
+    raise ValueError("Formato não suportado. Envie um arquivo .xlsx, .xls ou .csv.")
 
 
 # ---------------------------------------------------------------------------
@@ -224,31 +406,51 @@ with st.sidebar:
 
     st.divider()
     st.subheader("💾 Backup de Carteiras")
-    st.download_button(
-        "⬇️ Exportar JSON",
-        data=json.dumps(st.session_state.portfolios, indent=2, ensure_ascii=False),
-        file_name=f"portfolios_{_today:%Y%m%d}.json",
-        mime="application/json",
+    exp_c1, exp_c2 = st.columns(2)
+    exp_c1.download_button(
+        "⬇️ Excel",
+        data=_portfolios_to_excel_bytes(st.session_state.portfolios),
+        file_name=f"carteiras_{_today:%Y%m%d}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
     )
-    with st.popover("⬆️ Importar JSON", width="stretch"):
-        uploaded = st.file_uploader("Selecione um arquivo .json", type=["json"], key="import_json_file")
+    exp_c2.download_button(
+        "⬇️ CSV",
+        data=_portfolios_to_csv_bytes(st.session_state.portfolios),
+        file_name=f"carteiras_{_today:%Y%m%d}.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+    with st.popover("⬆️ Importar Excel / CSV", width="stretch"):
+        st.caption(
+            "Colunas aceitas: **portfolio** (ou *carteira*, opcional), **date** (*data*), "
+            "**type** (*compra/venda*, opcional), **ticker** (*ativo*), **shares** (*quantidade*), "
+            "**price** (*preço*) e **total** (opcional)."
+        )
+        uploaded = st.file_uploader(
+            "Selecione um arquivo .xlsx ou .csv",
+            type=["xlsx", "xls", "csv"],
+            key="import_table_file",
+        )
         import_mode = st.radio(
             "Modo de importação",
             ["Mesclar com existentes", "Substituir todas"],
-            key="import_json_mode",
+            key="import_table_mode",
         )
         if uploaded is not None and st.button("Importar carteiras", type="primary", width="stretch"):
             try:
-                loaded = _validate_imported_portfolios(json.loads(uploaded.getvalue().decode("utf-8")))
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                loaded = _parse_uploaded_portfolios(uploaded.getvalue(), uploaded.name)
+            except ValueError as exc:
                 st.error(f"Arquivo inválido: {exc}")
             else:
                 if import_mode == "Substituir todas":
                     st.session_state.portfolios = loaded
                 else:
                     st.session_state.portfolios.update(loaded)
-                st.session_state["_pending_toast"] = f"{len(loaded)} carteira(s) importada(s)."
+                n_tx = sum(len(v) for v in loaded.values())
+                st.session_state["_pending_toast"] = (
+                    f"{len(loaded)} carteira(s) importada(s) ({n_tx} transação(ões))."
+                )
                 st.rerun()
 
 # ---------------------------------------------------------------------------
